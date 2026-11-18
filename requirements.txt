@@ -1,0 +1,5 @@
+onnxruntime>=1.18.0
+av>=12.0.0
+numpy>=1.24.0
+keyboard>=0.13.5
+pynput>=1.7.6
