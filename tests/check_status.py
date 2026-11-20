@@ -1,7 +1,4 @@
-import os
-import sys
 import subprocess
 
-print("Python executable:", sys.executable)
-output = subprocess.getoutput('tasklist /FI "IMAGENAME eq Resolve.exe"')
-print(output)
+out = subprocess.getoutput('tasklist | findstr /i "python Resolve"')
+print(out)

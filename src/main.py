@@ -173,6 +173,10 @@ def main():
     ui.show()
     print("[✓] Скрипт активен! Выделите клип в DaVinci и нажмите Alt+S.")
 
+    # If launched with --auto-run (e.g. from DaVinci Scripts menu), immediately start processing!
+    if "--auto-run" in sys.argv:
+        ui.root.after(150, ui._on_remove_clicked)
+
     try:
         ui.root.mainloop()
     except KeyboardInterrupt:
