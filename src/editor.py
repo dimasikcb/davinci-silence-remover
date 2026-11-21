@@ -150,12 +150,15 @@ class TimelineEditor:
         all_track_clips: Dict[Tuple[str, int], List[ClipMeta]],
         silence_ranges: List[TimeRange],
         *,
+        target_clip_metas: Optional[List[ClipMeta]] = None,
         apply_fades: bool = False,
         fade_frames: int = 3,
         progress_cb: Optional[Callable[[float, str], None]] = None,
     ) -> Dict[str, object]:
         """
-        Executes ripple deletion of all silence ranges across all tracks.
+        Executes ripple deletion of all silence ranges.
+        If target_clip_metas is provided, ONLY those clips are processed and deleted.
+        Unselected clips remain completely untouched and are ripple-shifted using DeleteGaps.
         """
         if not silence_ranges:
             return {"status": "no_silence", "message": "Тишина не обнаружена."}
@@ -169,14 +172,25 @@ class TimelineEditor:
         if progress_cb:
             progress_cb(60.0, "Расчёт разрезов по трекам...")
 
-        # 1. Plan subclips for each track
+        # Determine which clips to process
+        is_partial = target_clip_metas is not None and len(target_clip_metas) > 0
+        if is_partial:
+            active_clips_dict: Dict[Tuple[str, int], List[ClipMeta]] = {}
+            for c in target_clip_metas:
+                key = (c.track_type, c.track_index)
+                active_clips_dict.setdefault(key, []).append(c)
+        else:
+            active_clips_dict = all_track_clips
+
+        # 1. Plan subclips for each affected track
         plans_by_track: Dict[Tuple[str, int], List[SubClipPlan]] = {}
         total_kept_duration = 0
 
-        for (t_type, t_idx), clips in all_track_clips.items():
+        for (t_type, t_idx), clips in active_clips_dict.items():
             track_plans: List[SubClipPlan] = []
             for clip in clips:
                 spans = slice_clip_by_silence(clip, sorted_silence)
+                rec_cursor = clip.start_frame
                 for sub_s, sub_e in spans:
                     dur = sub_e - sub_s
                     if dur <= 0:
@@ -187,14 +201,6 @@ class TimelineEditor:
                     src_in = clip.source_start + offset_from_clip_start
                     src_out = src_in + dur
 
-                    # Ripple shift: shift left by total silence before sub_s
-                    shift = compute_cumulative_silence(sorted_silence, sub_s)
-                    new_record = sub_s - shift
-
-                    # Media type logic:
-                    # Video 1: None (creates linked V1 + A1 if clip has audio)
-                    # Video > 1: 1 (video only)
-                    # Audio: 2 (audio only)
                     if t_type == "video":
                         m_type = None if t_idx == 1 else 1
                     else:
@@ -206,9 +212,10 @@ class TimelineEditor:
                         src_end=src_out,
                         track_type=t_type,
                         track_index=t_idx,
-                        record_frame=new_record,
+                        record_frame=rec_cursor,
                         media_type=m_type,
                     ))
+                    rec_cursor += dur
 
                     if t_type == "video" and t_idx == 1:
                         total_kept_duration += dur
@@ -219,51 +226,53 @@ class TimelineEditor:
         if not plans_by_track:
             raise RuntimeError("В результате нарезки не осталось ни одного фрагмента речи.")
 
-        # 2. Collect existing items to delete
-        all_items_to_delete = []
-        for clips in all_track_clips.values():
+        # 2. Collect items to delete (ONLY target clips being replaced!)
+        items_to_delete = []
+        for clips in active_clips_dict.values():
             for c in clips:
                 if c.item:
-                    all_items_to_delete.append(c.item)
+                    items_to_delete.append(c.item)
+                    # Also include linked items to prevent stray orphans
+                    try:
+                        linked = c.item.GetLinkedItems() or []
+                        items_to_delete.extend(linked)
+                    except Exception:
+                        pass
+
+        # Deduplicate
+        unique_items_to_delete = list({id(it): it for it in items_to_delete}.values())
 
         if progress_cb:
-            progress_cb(75.0, f"Удаление исходных клипов ({len(all_items_to_delete)} шт)...")
+            progress_cb(75.0, f"Замена исходных клипов ({len(unique_items_to_delete)} шт)...")
 
         # Delete old clips
-        if all_items_to_delete:
+        if unique_items_to_delete:
             try:
-                self.timeline.DeleteClips(all_items_to_delete)
+                self.timeline.DeleteClips(unique_items_to_delete)
             except Exception:
-                for it in all_items_to_delete:
+                for it in unique_items_to_delete:
                     try:
                         self.timeline.DeleteClips([it])
                     except Exception:
                         pass
 
         if progress_cb:
-            progress_cb(85.0, "Добавление очищенных фрагментов без пробелов...")
+            progress_cb(85.0, "Добавление очищенных фрагментов...")
 
-        # 3. Append new subclips track by track
-        # Primary track (Video 1) first
+        # 3. Append new subclips individually (individual calls guarantee success in Resolve API)
         v1_plans = plans_by_track.pop(("video", 1), [])
-        if v1_plans:
-            v1_dicts = []
-            for p in v1_plans:
-                d = {
-                    "mediaPoolItem": p.mp_item,
-                    "startFrame": p.src_start,
-                    "endFrame": p.src_end,
-                    "trackIndex": 1,
-                    "recordFrame": p.record_frame,
-                }
-                v1_dicts.append(d)
-            self.media_pool.AppendToTimeline(v1_dicts)
+        for p in v1_plans:
+            d = {
+                "mediaPoolItem": p.mp_item,
+                "startFrame": p.src_start,
+                "endFrame": p.src_end,
+                "trackIndex": 1,
+                "recordFrame": p.record_frame,
+            }
+            self.media_pool.AppendToTimeline([d])
 
-        # Other video tracks (V2, V3, ...)
         for (t_type, t_idx), plans in list(plans_by_track.items()):
-            if t_type != "video":
-                continue
-            v_dicts = []
+            m_type = 1 if t_type == "video" else 2
             for p in plans:
                 d = {
                     "mediaPoolItem": p.mp_item,
@@ -271,32 +280,17 @@ class TimelineEditor:
                     "endFrame": p.src_end,
                     "trackIndex": t_idx,
                     "recordFrame": p.record_frame,
-                    "mediaType": 1,
+                    "mediaType": m_type,
                 }
-                v_dicts.append(d)
-            if v_dicts:
-                self.media_pool.AppendToTimeline(v_dicts)
+                self.media_pool.AppendToTimeline([d])
 
-        # Standalone audio tracks (A2, A3, ...) if they were separate from V1
-        for (t_type, t_idx), plans in list(plans_by_track.items()):
-            if t_type != "audio" or t_idx == 1:
-                # If t_idx == 1, V1 already populated A1 if linked
-                continue
-            a_dicts = []
-            for p in plans:
-                d = {
-                    "mediaPoolItem": p.mp_item,
-                    "startFrame": p.src_start,
-                    "endFrame": p.src_end,
-                    "trackIndex": t_idx,
-                    "recordFrame": p.record_frame,
-                    "mediaType": 2,
-                }
-                a_dicts.append(d)
-            if a_dicts:
-                self.media_pool.AppendToTimeline(a_dicts)
+        # 4. Ripple downstream clips cleanly by deleting gaps
+        try:
+            self.timeline.DeleteGaps()
+        except Exception:
+            pass
 
-        # 4. Optional smooth audio crossfades / micro-fades
+        # 5. Optional audio crossfades
         if apply_fades and fade_frames > 0:
             if progress_cb:
                 progress_cb(95.0, "Применение мягких переходов звука на стыках...")
@@ -309,7 +303,7 @@ class TimelineEditor:
         kept_sec = total_kept_duration / fps
 
         if progress_cb:
-            progress_cb(100.0, f"Готово! Удалено {silence_sec:.1f} с тишины.")
+            progress_cb(100.0, f"Готово! Удалено {silence_sec:.1f} с тишины и мусора.")
 
         return {
             "status": "success",
@@ -328,10 +322,12 @@ class TimelineEditor:
         if not TimelineEditor._last_backup_clips:
             return {"status": "error", "message": "Нет сохранённой операции для отмены."}
 
+        backup = TimelineEditor._last_backup_clips
+        TimelineEditor._last_backup_clips = None  # Consume backup immediately to prevent double-undo
+
         if progress_cb:
             progress_cb(20.0, "Отмена изменений: сбор текущих клипов...")
 
-        # 1. Delete all current clips on modified tracks
         current_clips = self.rtl.get_all_clips()
         to_delete = []
         for clist in current_clips.values():
@@ -352,29 +348,23 @@ class TimelineEditor:
         if progress_cb:
             progress_cb(60.0, "Восстановление исходных клипов...")
 
-        # 2. Re-append original clips
-        backup = TimelineEditor._last_backup_clips
-        # Primary track (Video 1)
+        # Re-append original clips individually
         v1_clips = backup.get(("video", 1), [])
-        if v1_clips:
-            v1_dicts = [
-                {
-                    "mediaPoolItem": c.mp_item,
-                    "startFrame": c.source_start,
-                    "endFrame": c.source_end,
-                    "trackIndex": 1,
-                    "recordFrame": c.start_frame,
-                }
-                for c in v1_clips
-            ]
-            self.media_pool.AppendToTimeline(v1_dicts)
+        for c in v1_clips:
+            d = {
+                "mediaPoolItem": c.mp_item,
+                "startFrame": c.source_start,
+                "endFrame": c.source_end,
+                "trackIndex": 1,
+                "recordFrame": c.start_frame,
+            }
+            self.media_pool.AppendToTimeline([d])
 
-        # Other video tracks
         for (t_type, t_idx), clist in backup.items():
             if t_type != "video" or t_idx == 1:
                 continue
-            v_dicts = [
-                {
+            for c in clist:
+                d = {
                     "mediaPoolItem": c.mp_item,
                     "startFrame": c.source_start,
                     "endFrame": c.source_end,
@@ -382,17 +372,13 @@ class TimelineEditor:
                     "recordFrame": c.start_frame,
                     "mediaType": 1,
                 }
-                for c in clist
-            ]
-            if v_dicts:
-                self.media_pool.AppendToTimeline(v_dicts)
+                self.media_pool.AppendToTimeline([d])
 
-        # Standalone audio tracks
         for (t_type, t_idx), clist in backup.items():
             if t_type != "audio" or t_idx == 1:
                 continue
-            a_dicts = [
-                {
+            for c in clist:
+                d = {
                     "mediaPoolItem": c.mp_item,
                     "startFrame": c.source_start,
                     "endFrame": c.source_end,
@@ -400,12 +386,12 @@ class TimelineEditor:
                     "recordFrame": c.start_frame,
                     "mediaType": 2,
                 }
-                for c in clist
-            ]
-            if a_dicts:
-                self.media_pool.AppendToTimeline(a_dicts)
+                self.media_pool.AppendToTimeline([d])
 
-        TimelineEditor._last_backup_clips = None
+        try:
+            self.timeline.DeleteGaps()
+        except Exception:
+            pass
 
         if progress_cb:
             progress_cb(100.0, "Изменения успешно отменены!")

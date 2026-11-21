@@ -74,14 +74,17 @@ def run_silence_removal_pipeline(settings: dict, progress_cb=None) -> dict:
 
         if not selected_clip_metas:
             reference_clips = all_track_clips.get(("video", 1), []) or all_track_clips.get(("audio", 1), [])
+            target_clips = None
         else:
             ref_video = [c for c in selected_clip_metas if c.track_type == "video"]
             ref_audio = [c for c in selected_clip_metas if c.track_type == "audio"]
             reference_clips = ref_video if ref_video else ref_audio
+            target_clips = selected_clip_metas
 
         if progress_cb:
             progress_cb(12.0, f"Выделено {len(selected_items)} клип(ов). Анализ нейросетью...")
     else:
+        target_clips = None
         v1_clips = all_track_clips.get(("video", 1), [])
         if not v1_clips:
             a1_clips = all_track_clips.get(("audio", 1), [])
@@ -151,6 +154,7 @@ def run_silence_removal_pipeline(settings: dict, progress_cb=None) -> dict:
     result = editor.apply_silence_removal(
         all_track_clips=all_track_clips,
         silence_ranges=all_silence_ranges,
+        target_clip_metas=target_clips,
         apply_fades=False,
         fade_frames=0,
         progress_cb=progress_cb,
@@ -208,6 +212,7 @@ def setup_global_hotkeys(ui: DarkSilenceRemoverUI) -> None:
     import ctypes
     user32 = ctypes.windll.user32
     last_trigger_time = 0.0
+    last_undo_time = 0.0
 
     def _on_hotkey():
         nonlocal last_trigger_time
@@ -223,6 +228,7 @@ def setup_global_hotkeys(ui: DarkSilenceRemoverUI) -> None:
         import keyboard
 
         def _on_key(e):
+            nonlocal last_undo_time
             if e.event_type != "down":
                 return
 
@@ -237,7 +243,10 @@ def setup_global_hotkeys(ui: DarkSilenceRemoverUI) -> None:
                 # Check if Ctrl (VK_CONTROL = 0x11) is depressed
                 if bool(user32.GetAsyncKeyState(0x11) & 0x8000):
                     if TimelineEditor._last_backup_clips is not None:
-                        ui.root.after(0, ui._on_undo_clicked)
+                        now = time.time()
+                        if now - last_undo_time > 0.8:
+                            last_undo_time = now
+                            ui.root.after(0, ui._on_undo_clicked)
 
         keyboard.hook(_on_key)
 

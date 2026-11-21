@@ -214,47 +214,71 @@ class VADEngine:
         return merged
 
     @staticmethod
-    def _cut_hesitations(audio: np.ndarray, intervals: List[TimeRange], min_hesitation_ms: int = 550) -> List[TimeRange]:
+    def _cut_hesitations(
+        audio: np.ndarray,
+        intervals: List[TimeRange],
+        min_hesitation_ms: int = 300,
+        max_flux: float = 0.22,
+    ) -> List[TimeRange]:
         """
-        Detects and cuts out long monotone filler sounds ('aaaaa', 'eeeee', 'mmmmm').
-        In speech, articulate words have high spectral flux (>0.2).
-        Hesitation pauses have virtually zero spectral flux (<0.08) and constant frequency.
+        Detects and cuts out monotone filler sounds ('aaaa', 'eeee', 'mmmm', 'yyyy' >= 300ms).
+        Articulate speech phonemes change rapidly every 40-100ms (flux > 0.35).
+        Prolonged hesitation vowels have virtually stationary spectral envelope (flux < 0.22).
         """
+        sr = VAD_SAMPLE_RATE  # 16000
+        hop = 512  # 32ms
+        min_frames = max(3, int((min_hesitation_ms / 1000.0) * sr / hop))
         result: List[TimeRange] = []
-        min_samples = int(min_hesitation_ms * VAD_SAMPLE_RATE / 1000)
-        hop = 512
 
         for it in intervals:
-            dur = it.end - it.start
-            if dur < min_samples:
+            seg = audio[it.start : it.end]
+            if len(seg) < hop * min_frames:
                 result.append(it)
                 continue
 
-            seg = audio[it.start : it.end]
-            win_samples = int(0.5 * VAD_SAMPLE_RATE)
-            is_filler_mask = np.zeros(len(seg), dtype=bool)
+            frames = [seg[j : j + hop] for j in range(0, len(seg) - hop + 1, hop)]
+            if len(frames) < 2:
+                result.append(it)
+                continue
 
-            for w_start in range(0, len(seg) - win_samples + 1, hop):
-                w_chunk = seg[w_start : w_start + win_samples]
-                frames = [w_chunk[j : j + hop] for j in range(0, len(w_chunk) - hop, hop)]
-                if len(frames) >= 6:
-                    ffts = [np.abs(np.fft.rfft(f * np.hanning(len(f)))) for f in frames]
-                    ffts = [f / (np.linalg.norm(f) + 1e-9) for f in ffts]
-                    fluxes = [np.sum((ffts[k] - ffts[k - 1]) ** 2) for k in range(1, len(ffts))]
-                    avg_flux = float(np.mean(fluxes))
-                    rms = float(np.sqrt(np.mean(w_chunk ** 2)))
-                    if avg_flux < 0.08 and rms > 0.01:
-                        is_filler_mask[w_start : w_start + win_samples] = True
+            # Compute normalized FFT for each frame
+            ffts = [np.abs(np.fft.rfft(f * np.hanning(len(f)))) for f in frames]
+            ffts = [f / (np.linalg.norm(f) + 1e-9) for f in ffts]
+            fluxes = np.array([np.sum((ffts[k] - ffts[k - 1]) ** 2) for k in range(1, len(ffts))])
+            rms_vals = np.array([np.sqrt(np.mean(f ** 2)) for f in frames[1:]])
 
+            # A frame is a monotone vowel filler if flux < max_flux and rms > 0.02
+            is_filler_frame = (fluxes < max_flux) & (rms_vals > 0.02)
+
+            # Mark contiguous runs of filler frames >= min_frames
+            is_filler_sample = np.zeros(len(seg), dtype=bool)
+            cur_start = None
+            for i, val in enumerate(is_filler_frame):
+                if val:
+                    if cur_start is None:
+                        cur_start = i
+                else:
+                    if cur_start is not None:
+                        if (i - cur_start) >= min_frames:
+                            s_s = (cur_start + 1) * hop
+                            s_e = min(len(seg), (i + 1) * hop)
+                            is_filler_sample[s_s:s_e] = True
+                        cur_start = None
+            if cur_start is not None and (len(is_filler_frame) - cur_start) >= min_frames:
+                s_s = (cur_start + 1) * hop
+                s_e = len(seg)
+                is_filler_sample[s_s:s_e] = True
+
+            # Convert kept non-filler segments back to TimeRange
             cursor = 0
             while cursor < len(seg):
-                if not is_filler_mask[cursor]:
-                    start_s = cursor
-                    while cursor < len(seg) and not is_filler_mask[cursor]:
+                if not is_filler_sample[cursor]:
+                    s_idx = cursor
+                    while cursor < len(seg) and not is_filler_sample[cursor]:
                         cursor += 1
-                    end_s = cursor
-                    if (end_s - start_s) >= int(0.06 * VAD_SAMPLE_RATE):
-                        result.append(TimeRange(it.start + start_s, it.start + end_s))
+                    e_idx = cursor
+                    if (e_idx - s_idx) >= int(0.08 * sr):  # keep spans >= 80ms
+                        result.append(TimeRange(it.start + s_idx, it.start + e_idx))
                 else:
                     cursor += 1
 
