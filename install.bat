@@ -38,11 +38,14 @@ echo Модель готова.
 echo [3/4] Интеграция в меню DaVinci Resolve...
 set "TARGET_DIR=%APPDATA%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Scripts"
 if not exist "%TARGET_DIR%" mkdir "%TARGET_DIR%"
-if not exist "%TARGET_DIR%\Edit" mkdir "%TARGET_DIR%\Edit"
 
-:: Скопировать bridge-скрипт
+:: Очистка дубликатов из старых папок
+if exist "%TARGET_DIR%\Edit\Silence_Remover.py" del /f /q "%TARGET_DIR%\Edit\Silence_Remover.py" >nul 2>&1
+if exist "%PROGRAMDATA%\Blackmagic Design\DaVinci Resolve\Fusion\Scripts\Silence_Remover.py" del /f /q "%PROGRAMDATA%\Blackmagic Design\DaVinci Resolve\Fusion\Scripts\Silence_Remover.py" >nul 2>&1
+if exist "%PROGRAMDATA%\Blackmagic Design\DaVinci Resolve\Fusion\Scripts\Edit\Silence_Remover.py" del /f /q "%PROGRAMDATA%\Blackmagic Design\DaVinci Resolve\Fusion\Scripts\Edit\Silence_Remover.py" >nul 2>&1
+
+:: Скопировать один единственный bridge-скрипт
 copy /y "src\bridge.py" "%TARGET_DIR%\Silence_Remover.py" >nul 2>&1
-copy /y "src\bridge.py" "%TARGET_DIR%\Edit\Silence_Remover.py" >nul 2>&1
 
 echo [4/4] Создание ярлыка на рабочем столе...
 powershell -ExecutionPolicy Bypass -File create_shortcuts.ps1
