@@ -36,8 +36,8 @@ class DarkSilenceRemoverUI:
     BTN_UNDO_ACTIVE = "#3a4a5e"
     BTN_UNDO_HOVER = "#4a5d75"
 
-    WIDTH = 360
-    HEIGHT = 580
+    WIDTH = 380
+    HEIGHT = 650
 
     def __init__(
         self,
@@ -93,7 +93,7 @@ class DarkSilenceRemoverUI:
         self.root = root
 
         # Tkinter variables
-        self.var_sensitivity = tk.DoubleVar(value=0.45)
+        self.var_sensitivity = tk.DoubleVar(value=-26.0)
         self.var_min_silence = tk.DoubleVar(value=0.25)
         self.var_pad_before = tk.DoubleVar(value=0.08)
         self.var_pad_after = tk.DoubleVar(value=0.12)
@@ -242,25 +242,64 @@ class DarkSilenceRemoverUI:
         card = ttk.Frame(container, style="Card.TFrame", padding=(12, 6, 12, 6))
         card.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
 
+        # Header with presets
+        top_card = ttk.Frame(card, style="Card.TFrame")
+        top_card.pack(fill=tk.X, pady=(0, 3))
+
         ttk.Label(
-            card,
+            top_card,
             text="Параметры подстройки:",
             style="Card.TLabel",
             font=("Segoe UI", 9, "bold"),
-        ).pack(anchor=tk.W, pady=(0, 2))
+        ).pack(side=tk.LEFT)
 
-        # Sliders
+        # Quick Presets Bar
+        preset_frame = ttk.Frame(card, style="Card.TFrame")
+        preset_frame.pack(fill=tk.X, pady=(1, 5))
+
+        def _apply_preset(sens, min_sil, pad_b, pad_a):
+            self.var_sensitivity.set(sens)
+            self.var_min_silence.set(min_sil)
+            self.var_pad_before.set(pad_b)
+            self.var_pad_after.set(pad_a)
+
+        presets = [
+            ("⚡ Shorts / Reels", -22.0, 0.18, 0.06, 0.08),
+            ("🎬 YouTube", -26.0, 0.25, 0.08, 0.12),
+            ("🎙 Подкаст", -32.0, 0.40, 0.10, 0.15),
+        ]
+
+        for title, s, m, pb, pa in presets:
+            btn = tk.Button(
+                preset_frame,
+                text=title,
+                font=("Segoe UI", 8),
+                bg="#2e2e2e",
+                fg="#cfcfcf",
+                activebackground="#444444",
+                activeforeground="white",
+                relief=tk.FLAT,
+                cursor="hand2",
+                padx=5,
+                pady=2,
+                command=lambda s=s, m=m, pb=pb, pa=pa: _apply_preset(s, m, pb, pa),
+            )
+            btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
+
+        # Sliders with human-friendly labels and hints
         self._add_slider(
             card,
-            "Чувствительность речи:",
+            "Порог громкости тишины (dB):",
+            "← Только явная пауза (-35 dB)  |  Срезать шумы микрофона (-20 dB) →",
             self.var_sensitivity,
-            0.10,
-            0.90,
-            format_str="{:.2f}",
+            -50.0,
+            -10.0,
+            format_str="{:.0f} dB",
         )
         self._add_slider(
             card,
-            "Мин. длина тишины (сек):",
+            "Мин. длина паузы для вырезания:",
+            "Паузы короче этого времени НЕ вырезаются (0.25 с — оптимум)",
             self.var_min_silence,
             0.05,
             1.00,
@@ -268,7 +307,8 @@ class DarkSilenceRemoverUI:
         )
         self._add_slider(
             card,
-            "Отступ до слов (сек):",
+            "Запас перед фразой (Pre-roll):",
+            "Защита от проглатывания первой буквы ('П', 'Т', 'К', 'С')",
             self.var_pad_before,
             0.00,
             0.30,
@@ -276,7 +316,8 @@ class DarkSilenceRemoverUI:
         )
         self._add_slider(
             card,
-            "Отступ после слов (сек):",
+            "Запас после фразы (Post-roll):",
+            "Защита окончаний слов и естественного затухания голоса",
             self.var_pad_after,
             0.00,
             0.30,
@@ -338,13 +379,14 @@ class DarkSilenceRemoverUI:
         self,
         parent: ttk.Frame,
         label_text: str,
+        hint_text: str,
         var: tk.DoubleVar,
         from_: float,
         to_: float,
         format_str: str,
     ) -> None:
         frame = ttk.Frame(parent, style="Card.TFrame")
-        frame.pack(fill=tk.X, pady=1)
+        frame.pack(fill=tk.X, pady=2)
 
         top_row = ttk.Frame(frame, style="Card.TFrame")
         top_row.pack(fill=tk.X)
@@ -357,8 +399,13 @@ class DarkSilenceRemoverUI:
         )
         val_lbl.pack(side=tk.RIGHT)
 
-        def _on_move(val):
-            val_lbl.configure(text=format_str.format(float(val)))
+        def _update_val(*args):
+            try:
+                val_lbl.configure(text=format_str.format(float(var.get())))
+            except Exception:
+                pass
+
+        var.trace_add("write", _update_val)
 
         scale = ttk.Scale(
             frame,
@@ -367,9 +414,16 @@ class DarkSilenceRemoverUI:
             variable=var,
             orient=tk.HORIZONTAL,
             style="Dark.Horizontal.TScale",
-            command=_on_move,
         )
         scale.pack(fill=tk.X)
+
+        if hint_text:
+            ttk.Label(
+                frame,
+                text=hint_text,
+                style="CardMuted.TLabel",
+                font=("Segoe UI", 7),
+            ).pack(anchor=tk.W, pady=(0, 1))
 
     def _center_window(self) -> None:
         self.root.update_idletasks()
@@ -493,11 +547,10 @@ class DarkSilenceRemoverUI:
 
         # Gather settings
         settings = {
-            "threshold": float(self.var_sensitivity.get()),
+            "threshold_db": float(self.var_sensitivity.get()),
             "min_silence_ms": int(float(self.var_min_silence.get()) * 1000),
             "pad_before_ms": int(float(self.var_pad_before.get()) * 1000),
             "pad_after_ms": int(float(self.var_pad_after.get()) * 1000),
-            "filter_breaths": bool(self.var_filter_breaths.get()),
             "crossfade": bool(self.var_crossfade.get()),
         }
 
@@ -516,10 +569,9 @@ class DarkSilenceRemoverUI:
             )
 
             if result.get("status") == "success":
-                sec = result.get("silence_sec", 0.0)
-                segs = result.get("segments_count", 0)
-                self.set_stats(f"✅ Удалено {sec:.1f} с тишины ({segs} сегм.)")
-                self.set_status("Готово! Для отмены нажмите Ctrl+Z.")
+                cnt = result.get("processed_count", 1)
+                self.set_stats("✅ Готово! Нажмите Ctrl+Z в DaVinci для отмены.")
+                self.set_status("Готово! Одно нажатие Ctrl+Z вернёт целый клип.")
                 self.set_progress(100.0)
                 self.root.after(0, lambda: self._enable_undo(True))
 

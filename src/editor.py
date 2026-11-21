@@ -80,13 +80,70 @@ def slice_clip_by_silence(
 class TimelineEditor:
     """Orchestrates cutting, deleting, and appending clips across all tracks."""
 
-    # Cached state of clips prior to removal, enabling reliable 100% undo
-    _last_backup_clips: Optional[Dict[Tuple[str, int], List[ClipMeta]]] = None
-
     def __init__(self, rtl: ResolveTimeline):
         self.rtl = rtl
         self.timeline = rtl.timeline
         self.media_pool = rtl.media_pool
+
+    def apply_native_ripple_delete_silence(
+        self,
+        target_items: List[Any],
+        options: dict,
+        progress_cb: Optional[Callable[[float, str], None]] = None,
+    ) -> Dict[str, object]:
+        """
+        Executes DaVinci Resolve's native atomic RippleDeleteSilence API.
+        Creates exactly ONE entry in DaVinci's undo history:
+        Pressing Ctrl+Z in DaVinci restores the clip to its uncut whole state in 1 step!
+        """
+        if not target_items:
+            return {"status": "error", "message": "Клипы для обработки не найдены."}
+
+        fps = self.rtl.fps
+        pad_before_ms = options.get("pad_before_ms", 80)
+        pad_after_ms = options.get("pad_after_ms", 120)
+        min_silence_ms = options.get("min_silence_ms", 250)
+        threshold_db = float(options.get("threshold_db", -26.0))
+        crossfade = bool(options.get("crossfade", False))
+
+        pre_head = int(pad_before_ms / 1000.0 * fps)
+        post_tail = int(pad_after_ms / 1000.0 * fps)
+        min_strip = int(min_silence_ms / 1000.0 * fps)
+
+        dvr_options = {
+            "threshold": threshold_db,
+            "preHead": max(0, pre_head),
+            "postTail": max(0, post_tail),
+            "minimumToStrip": max(1, min_strip),
+            "crossFadeAudio": crossfade,
+        }
+
+        if progress_cb:
+            progress_cb(40.0, f"Нарезка тишины ({len(target_items)} клип(ов))...")
+
+        processed = 0
+        for it in target_items:
+            try:
+                res = it.RippleDeleteSilence(dvr_options)
+                if res:
+                    processed += 1
+            except Exception as e:
+                print(f"[!] Ошибка RippleDeleteSilence на клипе: {e}")
+
+        if processed == 0:
+            return {
+                "status": "no_silence",
+                "message": "Тишина по заданным параметрам не обнаружена.",
+            }
+
+        if progress_cb:
+            progress_cb(100.0, "Готово! Для отмены нажмите Ctrl+Z.")
+
+        return {
+            "status": "success",
+            "message": f"Готово! Обработано клипов: {processed}. Для отмены нажмите Ctrl+Z.",
+            "processed_count": processed,
+        }
 
     def apply_silence_removal(
         self,
