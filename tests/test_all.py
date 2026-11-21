@@ -40,9 +40,22 @@ def test_vad_and_breath():
 
     intervals = [TimeRange(0, 3200)]
     filtered = engine._filter_breaths(noise_breath, intervals)
+
+    # Filler cutting test (monotone 'aaaa' vowel > 0.55s cut, dynamic speech kept)
+    sr = 16000
+    t_v = np.linspace(0, 1.0, sr, endpoint=False, dtype=np.float32)
+    monotone_vowel = (0.3 * np.sin(2 * np.pi * 250 * t_v)).astype(np.float32)
+    cut_vowel = engine._cut_hesitations(monotone_vowel, [TimeRange(0, sr)], min_hesitation_ms=550)
+    assert len(cut_vowel) == 0, "Monotone 'aaaa' was not cut by _cut_hesitations"
+
+    speech_like = (0.3 * np.sin(2 * np.pi * (150 + 600 * t_v) * t_v)).astype(np.float32)
+    kept_speech = engine._cut_hesitations(speech_like, [TimeRange(0, sr)], min_hesitation_ms=550)
+    assert len(kept_speech) == 1, "Articulate speech was erroneously cut"
+
     print(f"      Silero VAD prob on silence: {p_sil:.4f} (OK)")
     print(f"      Breath filter test: original={len(intervals)}, after_filter={len(filtered)} (OK)")
-    print("      ✓ Silero VAD & Breath Filter: ПРОЙДЕН")
+    print(f"      Hesitation cutter test: 'aaaa' cut=OK, speech preserved=OK")
+    print("      ✓ Silero VAD, Breath & Hesitation Filter: ПРОЙДЕН")
 
 
 def test_audio_loader():

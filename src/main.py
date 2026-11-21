@@ -98,14 +98,12 @@ def run_silence_removal_pipeline(settings: dict, progress_cb=None) -> dict:
     all_silence_ranges: list[TimeRange] = []
     total_clips = len(reference_clips)
 
-    threshold = float(settings.get("threshold", 0.28))
-    if settings.get("keep_whisper", True):
-        threshold = min(threshold, 0.28)
-
-    min_silence_ms = int(settings.get("min_silence_ms", 300))
-    pad_before_ms = int(settings.get("pad_before_ms", 100))
-    pad_after_ms = int(settings.get("pad_after_ms", 150))
-    filter_breaths = bool(settings.get("filter_breaths", False))
+    threshold = float(settings.get("threshold", 0.45))
+    min_silence_ms = int(settings.get("min_silence_ms", 250))
+    pad_before_ms = int(settings.get("pad_before_ms", 70))
+    pad_after_ms = int(settings.get("pad_after_ms", 90))
+    filter_breaths = bool(settings.get("filter_breaths", True))
+    cut_hesitations = bool(settings.get("cut_hesitations", True))
 
     for idx, clip in enumerate(reference_clips):
         if not clip.file_path or not os.path.isfile(clip.file_path):
@@ -140,6 +138,7 @@ def run_silence_removal_pipeline(settings: dict, progress_cb=None) -> dict:
             pad_before_ms=pad_before_ms,
             pad_after_ms=pad_after_ms,
             filter_breaths=filter_breaths,
+            cut_hesitations=cut_hesitations,
             progress_cb=progress_cb,
         )
         all_silence_ranges.extend(silence_ranges)

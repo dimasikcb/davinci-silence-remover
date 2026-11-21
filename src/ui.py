@@ -1,10 +1,10 @@
 """
-ui.py - Compact floating modern dark UI for DaVinci Resolve Silence Remover.
-Matches DaVinci Resolve Studio dark aesthetic.
+ui.py - Minimal floating modern dark UI for DaVinci Resolve Silence Remover.
+Ultra-simple: One slider for pause length, One button to remove silence.
 Hotkeys:
   Alt + S (or Alt + Ы): Open / Focus window
   Enter: Start silence removal
-  Ctrl + Z: Undo last removal
+  Ctrl + Z: Instant 1-step undo
   Esc: Hide window
 """
 
@@ -13,14 +13,13 @@ from __future__ import annotations
 import os
 import sys
 import threading
-import time
 from typing import Callable, Optional
 import tkinter as tk
 from tkinter import ttk
 
 
 class DarkSilenceRemoverUI:
-    """Floating UI window styled for DaVinci Resolve Studio."""
+    """Compact floating UI window styled for DaVinci Resolve Studio."""
 
     # Colors
     BG_MAIN = "#1a1a1a"
@@ -28,16 +27,13 @@ class DarkSilenceRemoverUI:
     BG_INPUT = "#2f2f2f"
     FG_MAIN = "#e6e6e6"
     FG_MUTED = "#909090"
-    FG_HINT = "#666666"
     ACCENT = "#d63939"
     ACCENT_HOVER = "#eb4444"
-    ACCENT_ACTIVE = "#b52c2c"
-    SUCCESS = "#4caf50"
     BTN_UNDO_ACTIVE = "#3a4a5e"
     BTN_UNDO_HOVER = "#4a5d75"
 
-    WIDTH = 380
-    HEIGHT = 650
+    WIDTH = 340
+    HEIGHT = 280
 
     def __init__(
         self,
@@ -50,14 +46,8 @@ class DarkSilenceRemoverUI:
         self.is_visible = False
         self.is_running = False
 
-        # Variables
-        self.var_sensitivity = None
-        self.var_min_silence = None
-        self.var_pad_before = None
-        self.var_pad_after = None
-        self.var_filter_breaths = None
-        self.var_crossfade = None
-        self.var_autohide = None
+        # Single variable: pause duration between words
+        self.var_pause_duration = None
 
         # Widgets
         self.btn_remove = None
@@ -67,9 +57,9 @@ class DarkSilenceRemoverUI:
         self.progress_bar = None
 
     def build(self) -> DarkSilenceRemoverUI:
-        """Constructs the Tkinter UI window."""
+        """Constructs the minimal Tkinter UI window."""
         root = tk.Tk()
-        root.title("Remove Silence (AI) - DaVinci Resolve")
+        root.title("Silence Remover AI - DaVinci Resolve")
         root.configure(bg=self.BG_MAIN)
         root.geometry(f"{self.WIDTH}x{self.HEIGHT}")
         root.resizable(False, False)
@@ -82,9 +72,8 @@ class DarkSilenceRemoverUI:
         root.bind("<Control-z>", lambda event: self._on_undo_clicked())
         root.bind("<Control-Z>", lambda event: self._on_undo_clicked())
 
-        # Handle Ctrl+Z across all keyboard layouts (RU/EN) via Windows virtual keycode 90 (VK_Z)
+        # Support Russian layout for Ctrl+Z (VK_Z keycode 90)
         def _on_key(event):
-            # event.state & 4 means Ctrl is pressed, 90 is VK_Z (Z or Я on Russian layout)
             if (event.state & 4) and event.keycode == 90:
                 self._on_undo_clicked()
                 return "break"
@@ -92,14 +81,8 @@ class DarkSilenceRemoverUI:
         root.bind("<KeyPress>", _on_key)
         self.root = root
 
-        # Tkinter variables
-        self.var_sensitivity = tk.DoubleVar(value=0.28)
-        self.var_min_silence = tk.DoubleVar(value=0.30)
-        self.var_pad_before = tk.DoubleVar(value=0.10)
-        self.var_pad_after = tk.DoubleVar(value=0.15)
-        self.var_keep_whisper = tk.BooleanVar(value=True)
-        self.var_filter_breaths = tk.BooleanVar(value=False)
-        self.var_autohide = tk.BooleanVar(value=False)
+        # Single variable: default pause 0.25 seconds
+        self.var_pause_duration = tk.DoubleVar(value=0.25)
 
         self._apply_styles()
         self._build_layout()
@@ -131,7 +114,7 @@ class DarkSilenceRemoverUI:
             "Header.TLabel",
             background=self.BG_MAIN,
             foreground=self.FG_MAIN,
-            font=("Segoe UI", 12, "bold"),
+            font=("Segoe UI", 11, "bold"),
         )
         style.configure(
             "Badge.TLabel",
@@ -150,203 +133,125 @@ class DarkSilenceRemoverUI:
             "CardMuted.TLabel",
             background=self.BG_CARD,
             foreground=self.FG_MUTED,
-            font=("Segoe UI", 8),
+            font=("Segoe UI", 7),
         )
         style.configure(
             "Value.TLabel",
             background=self.BG_CARD,
             foreground="#64b5f6",
-            font=("Segoe UI", 8, "bold"),
+            font=("Segoe UI", 9, "bold"),
         )
-        style.configure(
-            "Dark.TCheckbutton",
-            background=self.BG_CARD,
-            foreground=self.FG_MAIN,
-            font=("Segoe UI", 9),
-        )
-        style.map(
-            "Dark.TCheckbutton",
-            background=[("active", self.BG_CARD), ("!active", self.BG_CARD)],
-        )
-
         style.configure(
             "Dark.Horizontal.TScale",
             background=self.BG_CARD,
             troughcolor=self.BG_INPUT,
         )
-
         style.configure(
             "Red.Horizontal.TProgressbar",
             troughcolor=self.BG_CARD,
             background=self.ACCENT,
-            thickness=6,
+            thickness=5,
         )
 
     def _build_layout(self) -> None:
-        container = ttk.Frame(self.root, style="Main.TFrame", padding=(14, 12, 14, 12))
+        container = ttk.Frame(self.root, style="Main.TFrame", padding=(14, 10, 14, 10))
         container.pack(fill=tk.BOTH, expand=True)
 
-        # Header Row
+        # Header
         header_frame = ttk.Frame(container, style="Main.TFrame")
         header_frame.pack(fill=tk.X, pady=(0, 8))
 
         ttk.Label(
             header_frame,
-            text="🔇  Remove Silence",
+            text="🔇  Silence & Noise Remover",
             style="Header.TLabel",
         ).pack(side=tk.LEFT)
 
         ttk.Label(
             header_frame,
-            text="AI Studio 21",
+            text="AI 21",
             style="Badge.TLabel",
         ).pack(side=tk.RIGHT)
 
-        # Main Action Button: Remove Silence
+        # 1. Main Big Button: Remove Silence & Noise
         self.btn_remove = tk.Button(
             container,
-            text="▶   Удалить тишину (Enter)",
-            font=("Segoe UI", 12, "bold"),
+            text="▶   Удалить тишину и шумы (Enter)",
+            font=("Segoe UI", 11, "bold"),
             bg=self.ACCENT,
             fg="white",
             activebackground=self.ACCENT_HOVER,
             activeforeground="white",
             relief=tk.FLAT,
             cursor="hand2",
-            padx=14,
-            pady=8,
+            padx=12,
+            pady=7,
             command=self._on_remove_clicked,
         )
         self.btn_remove.pack(fill=tk.X, pady=(0, 4))
 
-        # Secondary Button: Undo
+        # Secondary Undo Button
         self.btn_undo = tk.Button(
             container,
             text="↩   Отменить нарезку (Ctrl + Z)",
-            font=("Segoe UI", 9),
+            font=("Segoe UI", 8),
             bg="#2a2a2a",
             fg="#888888",
             activebackground=self.BTN_UNDO_HOVER,
             activeforeground="white",
             relief=tk.FLAT,
             cursor="arrow",
-            padx=10,
-            pady=4,
+            padx=8,
+            pady=3,
             state=tk.DISABLED,
             command=self._on_undo_clicked,
         )
         self.btn_undo.pack(fill=tk.X, pady=(0, 8))
 
-        # Settings Card Frame
-        card = ttk.Frame(container, style="Card.TFrame", padding=(12, 6, 12, 6))
-        card.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
+        # 2. Single Setting Card: Pause Duration
+        card = ttk.Frame(container, style="Card.TFrame", padding=(10, 6, 10, 6))
+        card.pack(fill=tk.X, pady=(0, 6))
 
-        # Header with presets
-        top_card = ttk.Frame(card, style="Card.TFrame")
-        top_card.pack(fill=tk.X, pady=(0, 3))
+        top_row = ttk.Frame(card, style="Card.TFrame")
+        top_row.pack(fill=tk.X)
 
         ttk.Label(
-            top_card,
-            text="Параметры подстройки:",
+            top_row,
+            text="Пауза между словами:",
             style="Card.TLabel",
             font=("Segoe UI", 9, "bold"),
         ).pack(side=tk.LEFT)
 
-        # Quick Presets Bar
-        preset_frame = ttk.Frame(card, style="Card.TFrame")
-        preset_frame.pack(fill=tk.X, pady=(1, 5))
-
-        def _apply_preset(sens, min_sil, pad_b, pad_a):
-            self.var_sensitivity.set(sens)
-            self.var_min_silence.set(min_sil)
-            self.var_pad_before.set(pad_b)
-            self.var_pad_after.set(pad_a)
-
-        presets = [
-            ("⚡ Shorts / Reels", 0.35, 0.20, 0.08, 0.10),
-            ("🎬 YouTube", 0.28, 0.30, 0.10, 0.15),
-            ("🎙 Подкаст", 0.22, 0.45, 0.12, 0.20),
-        ]
-
-        for title, s, m, pb, pa in presets:
-            btn = tk.Button(
-                preset_frame,
-                text=title,
-                font=("Segoe UI", 8),
-                bg="#2e2e2e",
-                fg="#cfcfcf",
-                activebackground="#444444",
-                activeforeground="white",
-                relief=tk.FLAT,
-                cursor="hand2",
-                padx=5,
-                pady=2,
-                command=lambda s=s, m=m, pb=pb, pa=pa: _apply_preset(s, m, pb, pa),
-            )
-            btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
-
-        # Sliders with human-friendly labels and hints
-        self._add_slider(
-            card,
-            "Чувствительность к речи (шёпот / голос):",
-            "← 0.25 ловит тихий шёпот и долгую 'ааа'  |  0.45 строже к паузам →",
-            self.var_sensitivity,
-            0.15,
-            0.70,
-            format_str="{:.2f}",
+        val_lbl = ttk.Label(
+            top_row,
+            text=f"{self.var_pause_duration.get():.2f} с",
+            style="Value.TLabel",
         )
-        self._add_slider(
+        val_lbl.pack(side=tk.RIGHT)
+
+        def _update_val(*args):
+            try:
+                val_lbl.configure(text=f"{float(self.var_pause_duration.get()):.2f} с")
+            except Exception:
+                pass
+
+        self.var_pause_duration.trace_add("write", _update_val)
+
+        scale = ttk.Scale(
             card,
-            "Мин. длина паузы для вырезания:",
-            "Паузы короче этого времени НЕ вырезаются (0.30 с — оптимум)",
-            self.var_min_silence,
-            0.10,
-            1.00,
-            format_str="{:.2f} с",
+            from_=0.10,
+            to=1.00,
+            variable=self.var_pause_duration,
+            orient=tk.HORIZONTAL,
+            style="Dark.Horizontal.TScale",
         )
-        self._add_slider(
+        scale.pack(fill=tk.X, pady=(2, 2))
+
+        ttk.Label(
             card,
-            "Запас перед словами (Pre-roll):",
-            "Защита от проглатывания первой буквы ('П', 'Т', 'К', 'С')",
-            self.var_pad_before,
-            0.00,
-            0.30,
-            format_str="{:.2f} с",
-        )
-        self._add_slider(
-            card,
-            "Запас после слов (Post-roll):",
-            "Защита протяжной 'ааа', окончаний слов и затухания голоса",
-            self.var_pad_after,
-            0.00,
-            0.30,
-            format_str="{:.2f} с",
-        )
-
-        # Checkboxes
-        ck_frame = ttk.Frame(card, style="Card.TFrame")
-        ck_frame.pack(fill=tk.X, pady=(3, 0))
-
-        ttk.Checkbutton(
-            ck_frame,
-            text="Оставлять шёпот и тихий голос",
-            variable=self.var_keep_whisper,
-            style="Dark.TCheckbutton",
-        ).pack(anchor=tk.W, pady=1)
-
-        ttk.Checkbutton(
-            ck_frame,
-            text="Умный фильтр резких вдохов",
-            variable=self.var_filter_breaths,
-            style="Dark.TCheckbutton",
-        ).pack(anchor=tk.W, pady=1)
-
-        ttk.Checkbutton(
-            ck_frame,
-            text="Скрывать окно через 2 сек после нарезки",
-            variable=self.var_autohide,
-            style="Dark.TCheckbutton",
-        ).pack(anchor=tk.W, pady=1)
+            text="Паузы, шумы и долгое 'ааа' длиннее этого значения вырезаются",
+            style="CardMuted.TLabel",
+        ).pack(anchor=tk.W)
 
         # Status and Progress Bar
         bottom_frame = ttk.Frame(container, style="Main.TFrame")
@@ -362,10 +267,10 @@ class DarkSilenceRemoverUI:
 
         self.lbl_status = ttk.Label(
             bottom_frame,
-            text="Готов • Нажмите 'Удалить тишину' (Esc скрыть)",
+            text="Готов • Alt + S (Esc скрыть)",
             style="Muted.TLabel",
         )
-        self.lbl_status.pack(anchor=tk.W, pady=(2, 3))
+        self.lbl_status.pack(anchor=tk.W, pady=(1, 2))
 
         self.progress_bar = ttk.Progressbar(
             bottom_frame,
@@ -373,56 +278,6 @@ class DarkSilenceRemoverUI:
             style="Red.Horizontal.TProgressbar",
         )
         self.progress_bar.pack(fill=tk.X)
-
-    def _add_slider(
-        self,
-        parent: ttk.Frame,
-        label_text: str,
-        hint_text: str,
-        var: tk.DoubleVar,
-        from_: float,
-        to_: float,
-        format_str: str,
-    ) -> None:
-        frame = ttk.Frame(parent, style="Card.TFrame")
-        frame.pack(fill=tk.X, pady=2)
-
-        top_row = ttk.Frame(frame, style="Card.TFrame")
-        top_row.pack(fill=tk.X)
-
-        ttk.Label(top_row, text=label_text, style="Card.TLabel").pack(side=tk.LEFT)
-        val_lbl = ttk.Label(
-            top_row,
-            text=format_str.format(var.get()),
-            style="Value.TLabel",
-        )
-        val_lbl.pack(side=tk.RIGHT)
-
-        def _update_val(*args):
-            try:
-                val_lbl.configure(text=format_str.format(float(var.get())))
-            except Exception:
-                pass
-
-        var.trace_add("write", _update_val)
-
-        scale = ttk.Scale(
-            frame,
-            from_=from_,
-            to=to_,
-            variable=var,
-            orient=tk.HORIZONTAL,
-            style="Dark.Horizontal.TScale",
-        )
-        scale.pack(fill=tk.X)
-
-        if hint_text:
-            ttk.Label(
-                frame,
-                text=hint_text,
-                style="CardMuted.TLabel",
-                font=("Segoe UI", 7),
-            ).pack(anchor=tk.W, pady=(0, 1))
 
     def _center_window(self) -> None:
         self.root.update_idletasks()
@@ -458,13 +313,9 @@ class DarkSilenceRemoverUI:
             self.show()
 
     def on_hotkey_pressed(self) -> None:
-        """Thread-safe handler for Alt + S hotkey: ONLY shows/focuses window. Does NOT auto-run."""
+        """Thread-safe handler for Alt + S hotkey: ONLY shows/focuses window."""
         if self.root:
-            self.root.after(0, self._handle_hotkey)
-
-    def _handle_hotkey(self) -> None:
-        """Shows the window and brings it to front, waiting for user click/enter."""
-        self.show()
+            self.root.after(0, self.show)
 
     def set_status(self, text: str) -> None:
         if self.root:
@@ -505,7 +356,7 @@ class DarkSilenceRemoverUI:
         self.is_running = True
         self._enable_undo(False)
         self.btn_remove.configure(state=tk.DISABLED)
-        self.set_status("Отмена нарезки: восстановление клипов...")
+        self.set_status("Отмена: восстановление исходного клипа...")
         self.set_progress(30.0)
 
         def _undo_worker():
@@ -514,7 +365,7 @@ class DarkSilenceRemoverUI:
                     progress_cb=lambda pct, msg: (self.set_progress(pct), self.set_status(msg))
                 )
                 if res.get("status") == "success":
-                    self.set_stats("↩ Исходный таймлайн полностью восстановлен!")
+                    self.set_stats("↩ Исходный целый клип полностью восстановлен!")
                     self.set_status("Готово")
                     self.set_progress(100.0)
                 else:
@@ -528,7 +379,7 @@ class DarkSilenceRemoverUI:
                 self.root.after(
                     0,
                     lambda: self.btn_remove.configure(
-                        state=tk.NORMAL, text="▶   Удалить тишину (Enter)"
+                        state=tk.NORMAL, text="▶   Удалить тишину и шумы (Enter)"
                     ),
                 )
 
@@ -538,20 +389,20 @@ class DarkSilenceRemoverUI:
         if self.is_running:
             return
         self.is_running = True
-        self.btn_remove.configure(state=tk.DISABLED, text="⏳  Обработка...")
+        self.btn_remove.configure(state=tk.DISABLED, text="⏳  Анализ и нарезка...")
         self._enable_undo(False)
         self.set_stats("")
-        self.set_status("Инициализация...")
+        self.set_status("Анализ нейросетью...")
         self.set_progress(5.0)
 
-        # Gather settings
+        # Pause duration in milliseconds
+        pause_ms = int(float(self.var_pause_duration.get()) * 1000)
         settings = {
-            "threshold": float(self.var_sensitivity.get()),
-            "min_silence_ms": int(float(self.var_min_silence.get()) * 1000),
-            "pad_before_ms": int(float(self.var_pad_before.get()) * 1000),
-            "pad_after_ms": int(float(self.var_pad_after.get()) * 1000),
-            "keep_whisper": bool(self.var_keep_whisper.get()),
-            "filter_breaths": bool(self.var_filter_breaths.get()),
+            "min_silence_ms": pause_ms,
+            "threshold": 0.45,  # Balanced Silero VAD threshold (detects words, rejects noise)
+            "pad_before_ms": 70,  # 0.07s pre-roll (protects start of words)
+            "pad_after_ms": 90,   # 0.09s post-roll (protects word endings)
+            "cut_hesitations": True,  # Cuts long monotone "aaaa", "eeee", "mmmm" > 0.6s
         }
 
         # Launch background worker thread
@@ -569,15 +420,12 @@ class DarkSilenceRemoverUI:
             )
 
             if result.get("status") == "success":
-                cnt = result.get("processed_count", 1)
-                self.set_stats("✅ Готово! Нажмите Ctrl+Z в DaVinci для отмены.")
-                self.set_status("Готово! Одно нажатие Ctrl+Z вернёт целый клип.")
+                sec = result.get("silence_sec", 0.0)
+                segs = result.get("segments_count", 0)
+                self.set_stats(f"✅ Удалено {sec:.1f} с мусора и тишины ({segs} сегм.)")
+                self.set_status("Готово! Для отмены нажмите Ctrl+Z.")
                 self.set_progress(100.0)
                 self.root.after(0, lambda: self._enable_undo(True))
-
-                # Auto-hide if option is checked
-                if self.var_autohide.get() and self.root:
-                    self.root.after(2000, self.hide)
             else:
                 msg = result.get("message", "Завершено.")
                 self.set_status(msg)
@@ -592,6 +440,6 @@ class DarkSilenceRemoverUI:
             self.root.after(
                 0,
                 lambda: self.btn_remove.configure(
-                    state=tk.NORMAL, text="▶   Удалить тишину (Enter)"
+                    state=tk.NORMAL, text="▶   Удалить тишину и шумы (Enter)"
                 ),
             )
