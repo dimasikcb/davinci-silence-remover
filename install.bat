@@ -20,7 +20,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [1/3] Установка необходимых библиотек (onnxruntime, av, numpy, keyboard, pynput)...
+echo [1/4] Установка необходимых библиотек (onnxruntime, av, numpy, keyboard, pynput)...
 python -m pip install -r requirements.txt
 if errorlevel 1 (
     echo [ОШИБКА] Не удалось установить зависимости.
@@ -28,55 +28,37 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [2/3] Проверка нейросети Silero VAD v5...
+echo [2/4] Проверка нейросети Silero VAD v5...
 if not exist "silero_vad.onnx" (
     echo Скачивание модели silero_vad.onnx...
     python -c "import urllib.request; urllib.request.urlretrieve('https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx', 'silero_vad.onnx')"
 )
 echo Модель готова.
 
-echo [3/3] Интеграция в меню DaVinci Resolve...
+echo [3/4] Интеграция в меню DaVinci Resolve...
 set "TARGET_DIR=%APPDATA%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Scripts"
 if not exist "%TARGET_DIR%" mkdir "%TARGET_DIR%"
 if not exist "%TARGET_DIR%\Edit" mkdir "%TARGET_DIR%\Edit"
 
-:: Создание ярлыка/скрипта в папке DaVinci
-python -c "
-import os, sys
-base = os.path.abspath('.')
-target_py = os.path.expandvars(r'%%APPDATA%%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Scripts\Silence_Remover.py')
-code = f'''#!/usr/bin/env python
-import sys, os
-proj = r\"{base}\"
-if proj not in sys.path: sys.path.insert(0, proj)
-try:
-    from src.main import run_silence_removal_pipeline
-    from src.ui import DarkSilenceRemoverUI
-    ui = DarkSilenceRemoverUI(on_process_callback=run_silence_removal_pipeline)
-    ui.build()
-    ui.show()
-    ui._on_remove_clicked()
-    ui.root.mainloop()
-except Exception as e:
-    import traceback
-    traceback.print_exc()
-'''
-with open(target_py, 'w', encoding='utf-8') as f:
-    f.write(code)
+:: Скопировать bridge-скрипт
+copy /y "src\bridge.py" "%TARGET_DIR%\Silence_Remover.py" >nul 2>&1
+copy /y "src\bridge.py" "%TARGET_DIR%\Edit\Silence_Remover.py" >nul 2>&1
 
-edit_py = os.path.expandvars(r'%%APPDATA%%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Scripts\Edit\Silence_Remover.py')
-with open(edit_py, 'w', encoding='utf-8') as f:
-    f.write(code)
-print('Скрипт успешно установлен в DaVinci Resolve!')
-"
+echo [4/4] Создание ярлыка на рабочем столе...
+powershell -ExecutionPolicy Bypass -File create_shortcuts.ps1
 
 echo.
 echo ========================================================
 echo  ✅ Установка успешно завершена!
 echo.
-echo  Как запускать:
-echo   1. В DaVinci: меню Workspace -> Scripts -> Silence_Remover
-echo   2. Или через start.bat (служба глобальной горячей клавиши Alt+S)
+echo  Как пользоваться:
+echo   1. Нажмите Alt+S (или Alt+Ы) в любой момент
+echo   2. Или запустите с рабочего стола: 'Silence Remover AI'
+echo   3. Или в DaVinci: меню Workspace -> Scripts -> Silence_Remover
+echo.
+echo   Откроется панель с настройками.
+echo   Нажмите 'Удалить тишину' (или Enter).
+echo   Для отмены нарезки нажмите Ctrl+Z!
 echo ========================================================
 echo.
 pause

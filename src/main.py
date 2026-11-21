@@ -1,30 +1,38 @@
 """
 main.py - Entry point for DaVinci Resolve Silence Remover (AI).
-Supports selected clips, multi-track ripple deletion, and robust global hotkey Alt+S.
+Features:
+- Single-instance enforcement (Windows Mutex & Localhost IPC)
+- Hotkeys: Alt + S / Alt + Ы (brings window to front)
+- Enter: start silence removal
+- Ctrl + Z: reliable timeline undo
+- No auto-run on start: opens window and waits for user click
 """
 
 from __future__ import annotations
 
 import os
 import sys
+import time
+import socket
+import threading
 
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DIR = os.path.dirname(CURRENT_DIR)
 if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
-import keyboard
 from src.resolve_api import ResolveTimeline, ClipMeta
 from src.audio_loader import load_audio
 from src.vad_engine import VADEngine, TimeRange
 from src.editor import TimelineEditor
 from src.ui import DarkSilenceRemoverUI
 
+IPC_PORT = 49281
+
 
 def run_silence_removal_pipeline(settings: dict, progress_cb=None) -> dict:
     """
-    Main execution pipeline triggered by Alt + S or Remove Silence button.
-    Supports both selected clips and entire timeline processing.
+    Main execution pipeline triggered by user clicking the button or pressing Enter.
     """
     if progress_cb:
         progress_cb(5.0, "Подключение к DaVinci Resolve...")
@@ -38,7 +46,6 @@ def run_silence_removal_pipeline(settings: dict, progress_cb=None) -> dict:
     has_selection = len(selected_items) > 0
 
     if has_selection:
-        # Find which ClipMeta objects correspond to selected items
         selected_clip_metas: list[ClipMeta] = []
         for (t_type, t_idx), clist in all_track_clips.items():
             for c in clist:
@@ -49,10 +56,8 @@ def run_silence_removal_pipeline(settings: dict, progress_cb=None) -> dict:
                     selected_clip_metas.append(c)
 
         if not selected_clip_metas:
-            # Fallback if names/times didn't match directly
             reference_clips = all_track_clips.get(("video", 1), []) or all_track_clips.get(("audio", 1), [])
         else:
-            # Use selected video clips or selected audio clips as audio reference
             ref_video = [c for c in selected_clip_metas if c.track_type == "video"]
             ref_audio = [c for c in selected_clip_metas if c.track_type == "audio"]
             reference_clips = ref_video if ref_video else ref_audio
@@ -73,8 +78,6 @@ def run_silence_removal_pipeline(settings: dict, progress_cb=None) -> dict:
             progress_cb(12.0, f"Обработка всего таймлайна ({len(reference_clips)} клипов)...")
 
     vad = VADEngine()
-
-    # Analyze audio across reference clips
     all_silence_ranges: list[TimeRange] = []
     total_clips = len(reference_clips)
 
@@ -123,59 +126,124 @@ def run_silence_removal_pipeline(settings: dict, progress_cb=None) -> dict:
     result = editor.apply_silence_removal(
         all_track_clips=all_track_clips,
         silence_ranges=all_silence_ranges,
-        apply_fades=settings.get("crossfade", True),
+        apply_fades=settings.get("crossfade", False),
         fade_frames=3,
         progress_cb=progress_cb,
     )
     return result
 
 
-def setup_global_hotkeys(ui: DarkSilenceRemoverUI) -> None:
-    """Sets up robust global hotkey Alt+S using multiple redundant handlers."""
-    # Method 1: keyboard library
-    try:
-        keyboard.add_hotkey("alt+s", ui.on_hotkey_pressed, suppress=False)
-        print("[✓] keyboard hook: Alt+S зарегистрирован.")
-    except Exception as e:
-        print(f"[!] keyboard hook warning: {e}")
+def run_undo_pipeline(progress_cb=None) -> dict:
+    """Restores the timeline state prior to the last silence removal."""
+    rtl = ResolveTimeline()
+    editor = TimelineEditor(rtl)
+    return editor.undo_silence_removal(progress_cb=progress_cb)
 
-    # Method 2: pynput fallback (works across tricky focus transitions)
+
+def try_signal_existing_instance() -> bool:
+    """
+    Checks if an instance is already running by attempting to connect to IPC_PORT.
+    If running, sends 'SHOW' and returns True.
+    """
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(0.5)
+        sock.connect(("127.0.0.1", IPC_PORT))
+        sock.sendall(b"SHOW\n")
+        sock.close()
+        return True
+    except (socket.error, OSError):
+        return False
+
+
+def start_ipc_server(ui: DarkSilenceRemoverUI) -> socket.socket:
+    """Starts listening on IPC_PORT to handle requests from secondary instances."""
+    server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server_sock.bind(("127.0.0.1", IPC_PORT))
+    server_sock.listen(5)
+
+    def _listen():
+        while True:
+            try:
+                conn, _ = server_sock.accept()
+                data = conn.recv(1024)
+                conn.close()
+                if b"SHOW" in data:
+                    ui.root.after(0, ui.show)
+            except Exception:
+                break
+
+    threading.Thread(target=_listen, daemon=True).start()
+    return server_sock
+
+
+def setup_global_hotkeys(ui: DarkSilenceRemoverUI) -> None:
+    """Sets up debounced global hotkey Alt+S and Alt+Ы (Russian layout)."""
+    last_trigger_time = 0.0
+
+    def _on_hotkey():
+        nonlocal last_trigger_time
+        now = time.time()
+        # Debounce: ignore repeated hits within 0.4s
+        if now - last_trigger_time < 0.4:
+            return
+        last_trigger_time = now
+        ui.on_hotkey_pressed()
+
+    # Use pynput GlobalHotKeys for cross-layout reliability
     try:
         from pynput import keyboard as pynput_kb
 
-        def _pynput_trigger():
-            ui.on_hotkey_pressed()
-
-        hotkey_listener = pynput_kb.GlobalHotKeys({
-            "<alt>+s": _pynput_trigger,
-            "<alt>+ы": _pynput_trigger,  # Russian layout support!
+        hotkeys = pynput_kb.GlobalHotKeys({
+            "<alt>+s": _on_hotkey,
+            "<alt>+ы": _on_hotkey,
         })
-        hotkey_listener.daemon = True
-        hotkey_listener.start()
-        print("[✓] pynput hook: Alt+S (и Alt+Ы) зарегистрирован.")
+        hotkeys.daemon = True
+        hotkeys.start()
+        print("[✓] Hotkey hook: Alt+S / Alt+Ы активен.")
     except Exception as e:
-        print(f"[!] pynput hook warning: {e}")
+        # Fallback to keyboard library if pynput fails
+        try:
+            import keyboard
+            keyboard.add_hotkey("alt+s", _on_hotkey, suppress=False)
+            print("[✓] Fallback keyboard hook: Alt+S активен.")
+        except Exception as e2:
+            print(f"[!] Warning registering hotkey: {e2}")
 
 
 def main():
+    # 1. Single Instance Check: if already running, focus existing window and exit!
+    if try_signal_existing_instance():
+        print("[✓] Окно уже запущено — выведено на передний план.")
+        sys.exit(0)
+
     print("=" * 60)
-    print("   DaVinci Resolve Silence Remover (AI) v2.0")
-    print("   Горячая клавиша: Alt + S -> АВТОМАТИЧЕСКАЯ НАРЕЗКА")
-    print("   Клавиша Esc: скрыть окно")
+    print("   DaVinci Resolve Silence Remover (AI) v2.1")
+    print("   Горячая клавиша: Alt + S (или Alt + Ы) -> открыть панель")
+    print("   Enter: удалить тишину  |  Ctrl + Z: отменить нарезку")
+    print("   Esc: скрыть окно")
     print("=" * 60)
 
-    ui = DarkSilenceRemoverUI(on_process_callback=run_silence_removal_pipeline)
+    # 2. Build UI
+    ui = DarkSilenceRemoverUI(
+        on_process_callback=run_silence_removal_pipeline,
+        on_undo_callback=run_undo_pipeline,
+    )
     ui.build()
 
+    # 3. Start IPC server to accept future 'SHOW' signals
+    try:
+        server_sock = start_ipc_server(ui)
+    except Exception as e:
+        print(f"[!] IPC Server error: {e}")
+
+    # 4. Setup debounced global hotkey
     setup_global_hotkeys(ui)
 
-    # Show window on initial startup
+    # 5. Show window and wait for user action (NO AUTO-RUN!)
     ui.show()
-    print("[✓] Скрипт активен! Выделите клип в DaVinci и нажмите Alt+S.")
-
-    # If launched with --auto-run (e.g. from DaVinci Scripts menu), immediately start processing!
-    if "--auto-run" in sys.argv:
-        ui.root.after(150, ui._on_remove_clicked)
+    print("[✓] Панель готова к работе. Выделите клипы и нажмите 'Удалить тишину'.")
 
     try:
         ui.root.mainloop()

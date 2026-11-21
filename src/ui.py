@@ -1,7 +1,11 @@
 """
 ui.py - Compact floating modern dark UI for DaVinci Resolve Silence Remover.
 Matches DaVinci Resolve Studio dark aesthetic.
-Global hotkey: Alt + S (automatically runs silence removal).
+Hotkeys:
+  Alt + S (or Alt + Ы): Open / Focus window
+  Enter: Start silence removal
+  Ctrl + Z: Undo last removal
+  Esc: Hide window
 """
 
 from __future__ import annotations
@@ -29,12 +33,19 @@ class DarkSilenceRemoverUI:
     ACCENT_HOVER = "#eb4444"
     ACCENT_ACTIVE = "#b52c2c"
     SUCCESS = "#4caf50"
+    BTN_UNDO_ACTIVE = "#3a4a5e"
+    BTN_UNDO_HOVER = "#4a5d75"
 
     WIDTH = 360
-    HEIGHT = 560
+    HEIGHT = 580
 
-    def __init__(self, on_process_callback: Callable[..., dict]):
+    def __init__(
+        self,
+        on_process_callback: Callable[..., dict],
+        on_undo_callback: Optional[Callable[..., dict]] = None,
+    ):
         self.on_process = on_process_callback
+        self.on_undo = on_undo_callback
         self.root: Optional[tk.Tk] = None
         self.is_visible = False
         self.is_running = False
@@ -50,6 +61,7 @@ class DarkSilenceRemoverUI:
 
         # Widgets
         self.btn_remove = None
+        self.btn_undo = None
         self.lbl_status = None
         self.lbl_stats = None
         self.progress_bar = None
@@ -63,9 +75,21 @@ class DarkSilenceRemoverUI:
         root.resizable(False, False)
         root.attributes("-topmost", True)
 
-        # Intercept close window and Esc to hide instead of exit
+        # Window controls
         root.protocol("WM_DELETE_WINDOW", self.hide)
         root.bind("<Escape>", lambda event: self.hide())
+        root.bind("<Return>", lambda event: self._on_remove_clicked())
+        root.bind("<Control-z>", lambda event: self._on_undo_clicked())
+        root.bind("<Control-Z>", lambda event: self._on_undo_clicked())
+
+        # Handle Ctrl+Z across all keyboard layouts (RU/EN) via Windows virtual keycode 90 (VK_Z)
+        def _on_key(event):
+            # event.state & 4 means Ctrl is pressed, 90 is VK_Z (Z or Я on Russian layout)
+            if (event.state & 4) and event.keycode == 90:
+                self._on_undo_clicked()
+                return "break"
+
+        root.bind("<KeyPress>", _on_key)
         self.root = root
 
         # Tkinter variables
@@ -74,7 +98,8 @@ class DarkSilenceRemoverUI:
         self.var_pad_before = tk.DoubleVar(value=0.08)
         self.var_pad_after = tk.DoubleVar(value=0.12)
         self.var_filter_breaths = tk.BooleanVar(value=True)
-        self.var_crossfade = tk.BooleanVar(value=True)
+        # Default crossfade False per user request (seamless cuts like native DaVinci)
+        self.var_crossfade = tk.BooleanVar(value=False)
         self.var_autohide = tk.BooleanVar(value=False)
 
         self._apply_styles()
@@ -164,7 +189,7 @@ class DarkSilenceRemoverUI:
 
         # Header Row
         header_frame = ttk.Frame(container, style="Main.TFrame")
-        header_frame.pack(fill=tk.X, pady=(0, 10))
+        header_frame.pack(fill=tk.X, pady=(0, 8))
 
         ttk.Label(
             header_frame,
@@ -178,33 +203,51 @@ class DarkSilenceRemoverUI:
             style="Badge.TLabel",
         ).pack(side=tk.RIGHT)
 
-        # Big "One-Click" Action Button
+        # Main Action Button: Remove Silence
         self.btn_remove = tk.Button(
             container,
-            text="▶   Remove Silence (Alt + S)",
-            font=("Segoe UI", 13, "bold"),
+            text="▶   Удалить тишину (Enter)",
+            font=("Segoe UI", 12, "bold"),
             bg=self.ACCENT,
             fg="white",
             activebackground=self.ACCENT_HOVER,
             activeforeground="white",
             relief=tk.FLAT,
             cursor="hand2",
-            padx=16,
-            pady=10,
+            padx=14,
+            pady=8,
             command=self._on_remove_clicked,
         )
-        self.btn_remove.pack(fill=tk.X, pady=(0, 10))
+        self.btn_remove.pack(fill=tk.X, pady=(0, 4))
+
+        # Secondary Button: Undo
+        self.btn_undo = tk.Button(
+            container,
+            text="↩   Отменить нарезку (Ctrl + Z)",
+            font=("Segoe UI", 9),
+            bg="#2a2a2a",
+            fg="#888888",
+            activebackground=self.BTN_UNDO_HOVER,
+            activeforeground="white",
+            relief=tk.FLAT,
+            cursor="arrow",
+            padx=10,
+            pady=4,
+            state=tk.DISABLED,
+            command=self._on_undo_clicked,
+        )
+        self.btn_undo.pack(fill=tk.X, pady=(0, 8))
 
         # Settings Card Frame
-        card = ttk.Frame(container, style="Card.TFrame", padding=(12, 8, 12, 8))
-        card.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+        card = ttk.Frame(container, style="Card.TFrame", padding=(12, 6, 12, 6))
+        card.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
 
         ttk.Label(
             card,
             text="Параметры подстройки:",
             style="Card.TLabel",
             font=("Segoe UI", 9, "bold"),
-        ).pack(anchor=tk.W, pady=(0, 4))
+        ).pack(anchor=tk.W, pady=(0, 2))
 
         # Sliders
         self._add_slider(
@@ -242,7 +285,7 @@ class DarkSilenceRemoverUI:
 
         # Checkboxes
         ck_frame = ttk.Frame(card, style="Card.TFrame")
-        ck_frame.pack(fill=tk.X, pady=(4, 0))
+        ck_frame.pack(fill=tk.X, pady=(3, 0))
 
         ttk.Checkbutton(
             ck_frame,
@@ -279,10 +322,10 @@ class DarkSilenceRemoverUI:
 
         self.lbl_status = ttk.Label(
             bottom_frame,
-            text="Готов  •  Alt + S авто-нарезка (Esc скрыть)",
+            text="Готов • Нажмите 'Удалить тишину' (Esc скрыть)",
             style="Muted.TLabel",
         )
-        self.lbl_status.pack(anchor=tk.W, pady=(2, 4))
+        self.lbl_status.pack(anchor=tk.W, pady=(2, 3))
 
         self.progress_bar = ttk.Progressbar(
             bottom_frame,
@@ -355,15 +398,13 @@ class DarkSilenceRemoverUI:
             self.show()
 
     def on_hotkey_pressed(self) -> None:
-        """Thread-safe handler for Alt + S hotkey: pops up and auto-executes."""
+        """Thread-safe handler for Alt + S hotkey: ONLY shows/focuses window. Does NOT auto-run."""
         if self.root:
-            self.root.after(0, self._execute_hotkey_action)
+            self.root.after(0, self._handle_hotkey)
 
-    def _execute_hotkey_action(self) -> None:
-        """Shows window and immediately triggers silence removal."""
+    def _handle_hotkey(self) -> None:
+        """Shows the window and brings it to front, waiting for user click/enter."""
         self.show()
-        if not self.is_running:
-            self._on_remove_clicked()
 
     def set_status(self, text: str) -> None:
         if self.root:
@@ -377,11 +418,68 @@ class DarkSilenceRemoverUI:
         if self.root:
             self.root.after(0, lambda: self.progress_bar.configure(value=percent))
 
+    def _enable_undo(self, enabled: bool) -> None:
+        if not self.btn_undo or not self.root:
+            return
+        if enabled:
+            self.btn_undo.configure(
+                state=tk.NORMAL,
+                bg=self.BTN_UNDO_ACTIVE,
+                fg="white",
+                cursor="hand2",
+            )
+        else:
+            self.btn_undo.configure(
+                state=tk.DISABLED,
+                bg="#2a2a2a",
+                fg="#888888",
+                cursor="arrow",
+            )
+
+    def _on_undo_clicked(self) -> None:
+        if self.is_running or not self.on_undo:
+            return
+        if str(self.btn_undo["state"]) == str(tk.DISABLED):
+            return
+
+        self.is_running = True
+        self._enable_undo(False)
+        self.btn_remove.configure(state=tk.DISABLED)
+        self.set_status("Отмена нарезки: восстановление клипов...")
+        self.set_progress(30.0)
+
+        def _undo_worker():
+            try:
+                res = self.on_undo(
+                    progress_cb=lambda pct, msg: (self.set_progress(pct), self.set_status(msg))
+                )
+                if res.get("status") == "success":
+                    self.set_stats("↩ Исходный таймлайн полностью восстановлен!")
+                    self.set_status("Готово")
+                    self.set_progress(100.0)
+                else:
+                    self.set_status(res.get("message", "Ошибка отмены."))
+                    self.set_progress(0.0)
+            except Exception as e:
+                self.set_status(f"❌ Ошибка отмены: {e}")
+                self.set_progress(0.0)
+            finally:
+                self.is_running = False
+                self.root.after(
+                    0,
+                    lambda: self.btn_remove.configure(
+                        state=tk.NORMAL, text="▶   Удалить тишину (Enter)"
+                    ),
+                )
+
+        threading.Thread(target=_undo_worker, daemon=True).start()
+
     def _on_remove_clicked(self) -> None:
         if self.is_running:
             return
         self.is_running = True
         self.btn_remove.configure(state=tk.DISABLED, text="⏳  Обработка...")
+        self._enable_undo(False)
         self.set_stats("")
         self.set_status("Инициализация...")
         self.set_progress(5.0)
@@ -413,9 +511,10 @@ class DarkSilenceRemoverUI:
             if result.get("status") == "success":
                 sec = result.get("silence_sec", 0.0)
                 segs = result.get("segments_count", 0)
-                self.set_stats(f"✅ Удалено {sec:.1f} с тишины ({segs} сегментов). Ctrl+Z для отмены.")
-                self.set_status("Готово!")
+                self.set_stats(f"✅ Удалено {sec:.1f} с тишины ({segs} сегм.)")
+                self.set_status("Готово! Для отмены нажмите Ctrl+Z.")
                 self.set_progress(100.0)
+                self.root.after(0, lambda: self._enable_undo(True))
 
                 # Auto-hide if option is checked
                 if self.var_autohide.get() and self.root:
@@ -434,6 +533,6 @@ class DarkSilenceRemoverUI:
             self.root.after(
                 0,
                 lambda: self.btn_remove.configure(
-                    state=tk.NORMAL, text="▶   Remove Silence (Alt + S)"
+                    state=tk.NORMAL, text="▶   Удалить тишину (Enter)"
                 ),
             )

@@ -80,6 +80,9 @@ def slice_clip_by_silence(
 class TimelineEditor:
     """Orchestrates cutting, deleting, and appending clips across all tracks."""
 
+    # Cached state of clips prior to removal, enabling reliable 100% undo
+    _last_backup_clips: Optional[Dict[Tuple[str, int], List[ClipMeta]]] = None
+
     def __init__(self, rtl: ResolveTimeline):
         self.rtl = rtl
         self.timeline = rtl.timeline
@@ -90,7 +93,7 @@ class TimelineEditor:
         all_track_clips: Dict[Tuple[str, int], List[ClipMeta]],
         silence_ranges: List[TimeRange],
         *,
-        apply_fades: bool = True,
+        apply_fades: bool = False,
         fade_frames: int = 3,
         progress_cb: Optional[Callable[[float, str], None]] = None,
     ) -> Dict[str, object]:
@@ -99,6 +102,9 @@ class TimelineEditor:
         """
         if not silence_ranges:
             return {"status": "no_silence", "message": "Тишина не обнаружена."}
+
+        # Save snapshot for undo
+        TimelineEditor._last_backup_clips = all_track_clips
 
         # Sort silence ranges chronologically
         sorted_silence = sorted(silence_ranges, key=lambda s: s.start)
@@ -255,6 +261,99 @@ class TimelineEditor:
             "kept_sec": kept_sec,
             "segments_count": len(v1_plans),
         }
+
+    def undo_silence_removal(
+        self, progress_cb: Optional[Callable[[float, str], None]] = None
+    ) -> Dict[str, object]:
+        """
+        Restores the timeline state prior to the last silence removal.
+        """
+        if not TimelineEditor._last_backup_clips:
+            return {"status": "error", "message": "Нет сохранённой операции для отмены."}
+
+        if progress_cb:
+            progress_cb(20.0, "Отмена изменений: сбор текущих клипов...")
+
+        # 1. Delete all current clips on modified tracks
+        current_clips = self.rtl.get_all_clips()
+        to_delete = []
+        for clist in current_clips.values():
+            for c in clist:
+                if c.item:
+                    to_delete.append(c.item)
+
+        if to_delete:
+            try:
+                self.timeline.DeleteClips(to_delete)
+            except Exception:
+                for it in to_delete:
+                    try:
+                        self.timeline.DeleteClips([it])
+                    except Exception:
+                        pass
+
+        if progress_cb:
+            progress_cb(60.0, "Восстановление исходных клипов...")
+
+        # 2. Re-append original clips
+        backup = TimelineEditor._last_backup_clips
+        # Primary track (Video 1)
+        v1_clips = backup.get(("video", 1), [])
+        if v1_clips:
+            v1_dicts = [
+                {
+                    "mediaPoolItem": c.mp_item,
+                    "startFrame": c.source_start,
+                    "endFrame": c.source_end,
+                    "trackIndex": 1,
+                    "recordFrame": c.start_frame,
+                }
+                for c in v1_clips
+            ]
+            self.media_pool.AppendToTimeline(v1_dicts)
+
+        # Other video tracks
+        for (t_type, t_idx), clist in backup.items():
+            if t_type != "video" or t_idx == 1:
+                continue
+            v_dicts = [
+                {
+                    "mediaPoolItem": c.mp_item,
+                    "startFrame": c.source_start,
+                    "endFrame": c.source_end,
+                    "trackIndex": t_idx,
+                    "recordFrame": c.start_frame,
+                    "mediaType": 1,
+                }
+                for c in clist
+            ]
+            if v_dicts:
+                self.media_pool.AppendToTimeline(v_dicts)
+
+        # Standalone audio tracks
+        for (t_type, t_idx), clist in backup.items():
+            if t_type != "audio" or t_idx == 1:
+                continue
+            a_dicts = [
+                {
+                    "mediaPoolItem": c.mp_item,
+                    "startFrame": c.source_start,
+                    "endFrame": c.source_end,
+                    "trackIndex": t_idx,
+                    "recordFrame": c.start_frame,
+                    "mediaType": 2,
+                }
+                for c in clist
+            ]
+            if a_dicts:
+                self.media_pool.AppendToTimeline(a_dicts)
+
+        TimelineEditor._last_backup_clips = None
+
+        if progress_cb:
+            progress_cb(100.0, "Изменения успешно отменены!")
+
+        return {"status": "success", "message": "Исходное состояние таймлайна восстановлено."}
 
     def _apply_audio_fades(self, fade_frames: int = 3) -> None:
         """Applies micro-fade in/out to all audio clips on the timeline to eliminate cut pops."""
