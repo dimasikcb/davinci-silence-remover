@@ -15,11 +15,27 @@ import sys
 import time
 import socket
 import threading
+import traceback
 
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DIR = os.path.dirname(CURRENT_DIR)
 if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
+
+# Crash logger for windowless pythonw
+def _log_unhandled_exception(exc_type, exc_value, exc_tb):
+    log_path = os.path.join(PROJECT_DIR, "crash.log")
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(f"\n--- Crash at {time.ctime()} ---\n")
+        traceback.print_exception(exc_type, exc_value, exc_tb, file=f)
+
+sys.excepthook = _log_unhandled_exception
+
+# Prevent crashes when running without a console (pythonw)
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 from src.resolve_api import ResolveTimeline, ClipMeta
 from src.audio_loader import load_audio
@@ -179,7 +195,9 @@ def start_ipc_server(ui: DarkSilenceRemoverUI) -> socket.socket:
 
 
 def setup_global_hotkeys(ui: DarkSilenceRemoverUI) -> None:
-    """Sets up debounced global hotkey Alt+S and Alt+Ы (Russian layout)."""
+    """Sets up robust global hotkey Alt+S and Alt+Ы (Russian layout) using low-level scan codes."""
+    import ctypes
+    user32 = ctypes.windll.user32
     last_trigger_time = 0.0
 
     def _on_hotkey():
@@ -191,64 +209,76 @@ def setup_global_hotkeys(ui: DarkSilenceRemoverUI) -> None:
         last_trigger_time = now
         ui.on_hotkey_pressed()
 
-    # Use pynput GlobalHotKeys for cross-layout reliability
+    # Method 1: Low-level keyboard hook by physical scan code (31 = 'S'/'Ы' on standard keyboards)
     try:
-        from pynput import keyboard as pynput_kb
+        import keyboard
 
-        hotkeys = pynput_kb.GlobalHotKeys({
-            "<alt>+s": _on_hotkey,
-            "<alt>+ы": _on_hotkey,
-        })
-        hotkeys.daemon = True
-        hotkeys.start()
-        print("[✓] Hotkey hook: Alt+S / Alt+Ы активен.")
-    except Exception as e:
-        # Fallback to keyboard library if pynput fails
+        def _on_key(e):
+            if e.event_type != "down":
+                return
+            # Scan code 31 is the physical key 'S' regardless of Russian/English layout
+            if e.scan_code == 31 or (e.name and e.name.lower() in ("s", "ы")):
+                # Check if Alt (VK_MENU = 0x12) is currently depressed
+                if bool(user32.GetAsyncKeyState(0x12) & 0x8000):
+                    _on_hotkey()
+
+        keyboard.hook(_on_key)
+
+        # Fallbacks for standard hotkey listeners
         try:
-            import keyboard
             keyboard.add_hotkey("alt+s", _on_hotkey, suppress=False)
-            print("[✓] Fallback keyboard hook: Alt+S активен.")
-        except Exception as e2:
-            print(f"[!] Warning registering hotkey: {e2}")
+            keyboard.add_hotkey("alt+ы", _on_hotkey, suppress=False)
+        except Exception:
+            pass
+
+        print("[✓] Hotkey hook: Alt+S / Alt+Ы (код 31) успешно активирован.")
+    except Exception as e:
+        print(f"[!] Ошибка установки глобального хука: {e}")
+
+
+def debug_log(msg: str):
+    log_path = os.path.join(PROJECT_DIR, "debug.log")
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
 
 
 def main():
+    debug_log("Starting main()...")
     # 1. Single Instance Check: if already running, focus existing window and exit!
     if try_signal_existing_instance():
-        print("[✓] Окно уже запущено — выведено на передний план.")
+        debug_log("Existing instance detected via IPC. Exiting.")
         sys.exit(0)
 
-    print("=" * 60)
-    print("   DaVinci Resolve Silence Remover (AI) v2.1")
-    print("   Горячая клавиша: Alt + S (или Alt + Ы) -> открыть панель")
-    print("   Enter: удалить тишину  |  Ctrl + Z: отменить нарезку")
-    print("   Esc: скрыть окно")
-    print("=" * 60)
-
-    # 2. Build UI
+    debug_log("Primary instance confirmed. Initializing UI...")
     ui = DarkSilenceRemoverUI(
         on_process_callback=run_silence_removal_pipeline,
         on_undo_callback=run_undo_pipeline,
     )
     ui.build()
+    debug_log("UI built.")
 
-    # 3. Start IPC server to accept future 'SHOW' signals
     try:
         server_sock = start_ipc_server(ui)
+        debug_log("IPC server started.")
     except Exception as e:
-        print(f"[!] IPC Server error: {e}")
+        debug_log(f"IPC Server error: {e}")
 
-    # 4. Setup debounced global hotkey
+    debug_log("Setting up global hotkeys...")
     setup_global_hotkeys(ui)
+    debug_log("Global hotkeys set up.")
 
-    # 5. Show window and wait for user action (NO AUTO-RUN!)
     ui.show()
-    print("[✓] Панель готова к работе. Выделите клипы и нажмите 'Удалить тишину'.")
+    debug_log("ui.show() called. Entering mainloop...")
 
     try:
         ui.root.mainloop()
+        debug_log("mainloop() exited normally.")
     except KeyboardInterrupt:
-        pass
+        debug_log("KeyboardInterrupt in mainloop.")
+    except Exception as e:
+        debug_log(f"Exception in mainloop: {e}")
+    finally:
+        debug_log("Exiting main().")
 
 
 if __name__ == "__main__":

@@ -382,9 +382,16 @@ class DarkSilenceRemoverUI:
     def show(self) -> None:
         if self.root:
             self.root.deiconify()
+            self.root.attributes("-topmost", True)
             self.root.lift()
             self.root.focus_force()
             self.is_visible = True
+            try:
+                import ctypes
+                hwnd = self.root.winfo_id()
+                ctypes.windll.user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
 
     def hide(self) -> None:
         if self.root:
