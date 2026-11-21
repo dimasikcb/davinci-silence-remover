@@ -48,47 +48,114 @@ IPC_PORT = 49281
 
 def run_silence_removal_pipeline(settings: dict, progress_cb=None) -> dict:
     """
-    Main execution pipeline using DaVinci Resolve's native atomic RippleDeleteSilence API.
-    Provides 100% native Ctrl+Z undo (1 step in DaVinci restores the entire uncut clip).
+    Main execution pipeline using Silero VAD v5 neural network.
+    Preserves quiet whisper, drawn-out vowels (aaaa), and allows 1-click Ctrl+Z restore.
     """
     if progress_cb:
-        progress_cb(10.0, "Подключение к DaVinci Resolve...")
+        progress_cb(5.0, "Подключение к DaVinci Resolve...")
 
     rtl = ResolveTimeline()
+    fps = rtl.fps
+    all_track_clips = rtl.get_all_clips()
 
     # Check for selected clips on the timeline
     selected_items = rtl.timeline.GetSelectedClips() or []
-    target_audio_items = []
+    has_selection = len(selected_items) > 0
 
-    if selected_items:
-        # Collect time ranges of all selected items
-        selected_ranges = [(int(it.GetStart()), int(it.GetEnd())) for it in selected_items]
-        # Find all audio items intersecting selected ranges
-        _, a_count = rtl.get_track_counts()
-        for a_idx in range(1, a_count + 1):
-            for a_it in rtl.timeline.GetItemListInTrack("audio", a_idx) or []:
-                s, e = int(a_it.GetStart()), int(a_it.GetEnd())
-                if any(max(s, sel_s) < min(e, sel_e) for sel_s, sel_e in selected_ranges):
-                    target_audio_items.append(a_it)
+    if has_selection:
+        selected_clip_metas: list[ClipMeta] = []
+        for (t_type, t_idx), clist in all_track_clips.items():
+            for c in clist:
+                if any(
+                    (c.item.GetName() == sel.GetName() and c.item.GetStart() == sel.GetStart() and c.item.GetEnd() == sel.GetEnd())
+                    for sel in selected_items
+                ):
+                    selected_clip_metas.append(c)
+
+        if not selected_clip_metas:
+            reference_clips = all_track_clips.get(("video", 1), []) or all_track_clips.get(("audio", 1), [])
+        else:
+            ref_video = [c for c in selected_clip_metas if c.track_type == "video"]
+            ref_audio = [c for c in selected_clip_metas if c.track_type == "audio"]
+            reference_clips = ref_video if ref_video else ref_audio
+
         if progress_cb:
-            progress_cb(25.0, f"Выделено {len(selected_items)} клип(ов). Анализ...")
+            progress_cb(12.0, f"Выделено {len(selected_items)} клип(ов). Анализ нейросетью...")
     else:
-        # If no clips selected, process all clips on A1
-        target_audio_items = rtl.timeline.GetItemListInTrack("audio", 1) or []
+        v1_clips = all_track_clips.get(("video", 1), [])
+        if not v1_clips:
+            a1_clips = all_track_clips.get(("audio", 1), [])
+            if not a1_clips:
+                raise RuntimeError("На таймлайне не найдено ни одного клипа.")
+            reference_clips = a1_clips
+        else:
+            reference_clips = v1_clips
+
         if progress_cb:
-            progress_cb(25.0, f"Обработка всего таймлайна ({len(target_audio_items)} клип(ов))...")
+            progress_cb(12.0, f"Обработка всего таймлайна нейросетью ({len(reference_clips)} клипов)...")
 
-    if not target_audio_items:
-        raise RuntimeError("На таймлайне не найдено аудио-клипов для нарезки.")
+    vad = VADEngine()
+    all_silence_ranges: list[TimeRange] = []
+    total_clips = len(reference_clips)
 
-    # Execute native atomic silence removal
+    threshold = float(settings.get("threshold", 0.28))
+    if settings.get("keep_whisper", True):
+        threshold = min(threshold, 0.28)
+
+    min_silence_ms = int(settings.get("min_silence_ms", 300))
+    pad_before_ms = int(settings.get("pad_before_ms", 100))
+    pad_after_ms = int(settings.get("pad_after_ms", 150))
+    filter_breaths = bool(settings.get("filter_breaths", False))
+
+    for idx, clip in enumerate(reference_clips):
+        if not clip.file_path or not os.path.isfile(clip.file_path):
+            continue
+
+        clip_start_sec = clip.source_start / fps
+        clip_dur_sec = clip.duration / fps
+
+        if progress_cb:
+            clip_name = os.path.basename(clip.file_path)
+            progress_cb(
+                20.0 + (idx / max(1, total_clips)) * 35.0,
+                f"Анализ нейросетью {idx+1}/{total_clips}: {clip_name}...",
+            )
+
+        audio = load_audio(
+            clip.file_path,
+            start_sec=clip_start_sec,
+            duration_sec=clip_dur_sec,
+        )
+
+        if len(audio) < 512:
+            continue
+
+        silence_ranges = vad.get_silence_timeline_ranges(
+            audio=audio,
+            clip_tl_start=clip.start_frame,
+            clip_duration=clip.duration,
+            fps=fps,
+            threshold=threshold,
+            min_silence_ms=min_silence_ms,
+            pad_before_ms=pad_before_ms,
+            pad_after_ms=pad_after_ms,
+            filter_breaths=filter_breaths,
+            progress_cb=progress_cb,
+        )
+        all_silence_ranges.extend(silence_ranges)
+
+    if not all_silence_ranges:
+        return {"status": "no_silence", "message": "Тишина не обнаружена (всё заполнено речью)."}
+
+    # Execute timeline editing (Ripple Delete across all tracks)
     editor = TimelineEditor(rtl)
-    result = editor.apply_native_ripple_delete_silence(
-        target_items=target_audio_items,
-        options=settings,
+    result = editor.apply_silence_removal(
+        all_track_clips=all_track_clips,
+        silence_ranges=all_silence_ranges,
+        apply_fades=False,
+        fade_frames=0,
         progress_cb=progress_cb,
     )
-    return result
     return result
 
 
@@ -152,18 +219,26 @@ def setup_global_hotkeys(ui: DarkSilenceRemoverUI) -> None:
         last_trigger_time = now
         ui.on_hotkey_pressed()
 
-    # Method 1: Low-level keyboard hook by physical scan code (31 = 'S'/'Ы' on standard keyboards)
+    # Method 1: Low-level keyboard hook by physical scan codes
     try:
         import keyboard
 
         def _on_key(e):
             if e.event_type != "down":
                 return
-            # Scan code 31 is the physical key 'S' regardless of Russian/English layout
+
+            # Hotkey 1: Alt + S (scan code 31 = 'S'/'Ы')
             if e.scan_code == 31 or (e.name and e.name.lower() in ("s", "ы")):
-                # Check if Alt (VK_MENU = 0x12) is currently depressed
                 if bool(user32.GetAsyncKeyState(0x12) & 0x8000):
                     _on_hotkey()
+                    return
+
+            # Hotkey 2: Ctrl + Z (scan code 44 = 'Z'/'Я') for instant 1-step undo
+            if e.scan_code == 44 or (e.name and e.name.lower() in ("z", "я")):
+                # Check if Ctrl (VK_CONTROL = 0x11) is depressed
+                if bool(user32.GetAsyncKeyState(0x11) & 0x8000):
+                    if TimelineEditor._last_backup_clips is not None:
+                        ui.root.after(0, ui._on_undo_clicked)
 
         keyboard.hook(_on_key)
 
@@ -174,7 +249,7 @@ def setup_global_hotkeys(ui: DarkSilenceRemoverUI) -> None:
         except Exception:
             pass
 
-        print("[✓] Hotkey hook: Alt+S / Alt+Ы (код 31) успешно активирован.")
+        print("[✓] Hotkey hook: Alt+S / Alt+Ы и Ctrl+Z активны.")
     except Exception as e:
         print(f"[!] Ошибка установки глобального хука: {e}")
 

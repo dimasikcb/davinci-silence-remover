@@ -128,7 +128,8 @@ class VADEngine:
 
         # 1. Compute chunk probabilities
         speech_probs = []
-        neg_threshold = max(0.10, threshold - 0.15)
+        # Hysteresis threshold: whisper-friendly speech onset, deep silence exit
+        neg_threshold = max(0.08, threshold * 0.5)
         total_chunks = audio_len // WINDOW_SIZE
 
         for idx, start_sample in enumerate(range(0, audio_len - WINDOW_SIZE + 1, WINDOW_SIZE)):
@@ -273,17 +274,18 @@ class VADEngine:
     @staticmethod
     def _filter_breaths(audio: np.ndarray, intervals: List[TimeRange]) -> List[TimeRange]:
         """
-        Detects inhalations/breaths using acoustic features:
-        - Short duration (< 450 ms)
-        - High spectral centroid (> 2200 Hz)
-        - Low RMS energy (< 0.08)
-        - High zero-crossing rate (> 0.09)
-        - High ratio of high-frequency energy (> 2500 Hz)
+        Detects sharp inhalations/breaths while strictly preserving quiet whisper.
+        - Only checks short segments (< 250 ms)
+        - High spectral centroid (> 2600 Hz)
+        - Very low RMS (< 0.04)
+        - High zero-crossing rate (> 0.12)
+        - High ratio of high-frequency energy (> 2800 Hz)
         """
         kept: List[TimeRange] = []
         for it in intervals:
             dur_ms = (it.end - it.start) / VAD_SAMPLE_RATE * 1000.0
-            if dur_ms < 450.0:
+            # Whisper and drawn-out vowels last > 250ms and are always preserved
+            if dur_ms < 250.0:
                 seg = audio[it.start : it.end]
                 if len(seg) < 64:
                     continue
@@ -302,17 +304,17 @@ class VADEngine:
                 total_energy = float(np.sum(fft_vals)) + 1e-12
                 centroid = float(np.sum(freqs * fft_vals) / total_energy)
 
-                # 4. High-frequency ratio (> 2500 Hz)
-                hf_mask = freqs >= 2500.0
+                # 4. High-frequency ratio (> 2800 Hz)
+                hf_mask = freqs >= 2800.0
                 hf_energy = float(np.sum(fft_vals[hf_mask]))
                 hf_ratio = hf_energy / total_energy
 
-                # Inhalation signature: quiet, friction-like noise in high frequencies
+                # Sharp inhalation signature: very short, quiet, high-frequency noise
                 is_breath = (
-                    centroid > 2200.0
-                    and rms < 0.08
-                    and zcr > 0.09
-                    and hf_ratio > 0.50
+                    centroid > 2600.0
+                    and rms < 0.04
+                    and zcr > 0.12
+                    and hf_ratio > 0.55
                 )
                 if is_breath:
                     # Skip this segment (classified as breath)

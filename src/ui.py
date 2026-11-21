@@ -93,13 +93,12 @@ class DarkSilenceRemoverUI:
         self.root = root
 
         # Tkinter variables
-        self.var_sensitivity = tk.DoubleVar(value=-26.0)
-        self.var_min_silence = tk.DoubleVar(value=0.25)
-        self.var_pad_before = tk.DoubleVar(value=0.08)
-        self.var_pad_after = tk.DoubleVar(value=0.12)
-        self.var_filter_breaths = tk.BooleanVar(value=True)
-        # Default crossfade False per user request (seamless cuts like native DaVinci)
-        self.var_crossfade = tk.BooleanVar(value=False)
+        self.var_sensitivity = tk.DoubleVar(value=0.28)
+        self.var_min_silence = tk.DoubleVar(value=0.30)
+        self.var_pad_before = tk.DoubleVar(value=0.10)
+        self.var_pad_after = tk.DoubleVar(value=0.15)
+        self.var_keep_whisper = tk.BooleanVar(value=True)
+        self.var_filter_breaths = tk.BooleanVar(value=False)
         self.var_autohide = tk.BooleanVar(value=False)
 
         self._apply_styles()
@@ -264,9 +263,9 @@ class DarkSilenceRemoverUI:
             self.var_pad_after.set(pad_a)
 
         presets = [
-            ("⚡ Shorts / Reels", -22.0, 0.18, 0.06, 0.08),
-            ("🎬 YouTube", -26.0, 0.25, 0.08, 0.12),
-            ("🎙 Подкаст", -32.0, 0.40, 0.10, 0.15),
+            ("⚡ Shorts / Reels", 0.35, 0.20, 0.08, 0.10),
+            ("🎬 YouTube", 0.28, 0.30, 0.10, 0.15),
+            ("🎙 Подкаст", 0.22, 0.45, 0.12, 0.20),
         ]
 
         for title, s, m, pb, pa in presets:
@@ -289,25 +288,25 @@ class DarkSilenceRemoverUI:
         # Sliders with human-friendly labels and hints
         self._add_slider(
             card,
-            "Порог громкости тишины (dB):",
-            "← Только явная пауза (-35 dB)  |  Срезать шумы микрофона (-20 dB) →",
+            "Чувствительность к речи (шёпот / голос):",
+            "← 0.25 ловит тихий шёпот и долгую 'ааа'  |  0.45 строже к паузам →",
             self.var_sensitivity,
-            -50.0,
-            -10.0,
-            format_str="{:.0f} dB",
+            0.15,
+            0.70,
+            format_str="{:.2f}",
         )
         self._add_slider(
             card,
             "Мин. длина паузы для вырезания:",
-            "Паузы короче этого времени НЕ вырезаются (0.25 с — оптимум)",
+            "Паузы короче этого времени НЕ вырезаются (0.30 с — оптимум)",
             self.var_min_silence,
-            0.05,
+            0.10,
             1.00,
             format_str="{:.2f} с",
         )
         self._add_slider(
             card,
-            "Запас перед фразой (Pre-roll):",
+            "Запас перед словами (Pre-roll):",
             "Защита от проглатывания первой буквы ('П', 'Т', 'К', 'С')",
             self.var_pad_before,
             0.00,
@@ -316,8 +315,8 @@ class DarkSilenceRemoverUI:
         )
         self._add_slider(
             card,
-            "Запас после фразы (Post-roll):",
-            "Защита окончаний слов и естественного затухания голоса",
+            "Запас после слов (Post-roll):",
+            "Защита протяжной 'ааа', окончаний слов и затухания голоса",
             self.var_pad_after,
             0.00,
             0.30,
@@ -330,15 +329,15 @@ class DarkSilenceRemoverUI:
 
         ttk.Checkbutton(
             ck_frame,
-            text="Умный фильтр вздохов и дыхания",
-            variable=self.var_filter_breaths,
+            text="Оставлять шёпот и тихий голос",
+            variable=self.var_keep_whisper,
             style="Dark.TCheckbutton",
         ).pack(anchor=tk.W, pady=1)
 
         ttk.Checkbutton(
             ck_frame,
-            text="Плавный переход звука на стыках",
-            variable=self.var_crossfade,
+            text="Умный фильтр резких вдохов",
+            variable=self.var_filter_breaths,
             style="Dark.TCheckbutton",
         ).pack(anchor=tk.W, pady=1)
 
@@ -547,11 +546,12 @@ class DarkSilenceRemoverUI:
 
         # Gather settings
         settings = {
-            "threshold_db": float(self.var_sensitivity.get()),
+            "threshold": float(self.var_sensitivity.get()),
             "min_silence_ms": int(float(self.var_min_silence.get()) * 1000),
             "pad_before_ms": int(float(self.var_pad_before.get()) * 1000),
             "pad_after_ms": int(float(self.var_pad_after.get()) * 1000),
-            "crossfade": bool(self.var_crossfade.get()),
+            "keep_whisper": bool(self.var_keep_whisper.get()),
+            "filter_breaths": bool(self.var_filter_breaths.get()),
         }
 
         # Launch background worker thread
