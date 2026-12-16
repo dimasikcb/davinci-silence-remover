@@ -5,7 +5,7 @@ def create_shortcuts():
     import win32com.client
     shell = win32com.client.Dispatch("WScript.Shell")
     
-    project_dir = r"C:\Users\admin\.gemini\antigravity\scratch\davinci-silence-remover"
+    project_dir = os.path.dirname(os.path.abspath(__file__))
     main_py = os.path.join(project_dir, "src", "main.py")
     pythonw_exe = sys.executable.replace("python.exe", "pythonw.exe")
     python_exe = sys.executable

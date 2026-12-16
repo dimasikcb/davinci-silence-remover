@@ -1,19 +1,17 @@
 """
 ui.py - Minimal floating modern dark UI for DaVinci Resolve Silence Remover.
-Ultra-simple: One slider for pause length, One button to remove silence.
 Hotkeys:
   Alt + S (or Alt + Ы): Open / Focus window
-  Enter: Start silence removal
-  Ctrl + Z: Instant 1-step undo
-  Esc: Hide window
+  Enter: Start silence removal (runs silently in background from disk)
+  Ctrl + Z: Instant 1-step Undo (restores original state)
+  Ctrl + Shift + Z: Redo (restores cut back)
+  Esc: Hide window (keeps background processing running)
 """
 
 from __future__ import annotations
 
-import os
-import sys
 import threading
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 import tkinter as tk
 from tkinter import ttk
 
@@ -21,7 +19,6 @@ from tkinter import ttk
 class DarkSilenceRemoverUI:
     """Compact floating UI window styled for DaVinci Resolve Studio."""
 
-    # Colors
     BG_MAIN = "#1a1a1a"
     BG_CARD = "#242424"
     BG_INPUT = "#2f2f2f"
@@ -32,29 +29,40 @@ class DarkSilenceRemoverUI:
     BTN_UNDO_ACTIVE = "#3a4a5e"
     BTN_UNDO_HOVER = "#4a5d75"
 
-    WIDTH = 340
-    HEIGHT = 280
+    WIDTH = 370
+    HEIGHT = 300
 
     def __init__(
         self,
         on_process_callback: Callable[..., dict],
         on_undo_callback: Optional[Callable[..., dict]] = None,
+        on_redo_callback: Optional[Callable[..., dict]] = None,
+        on_scope_check_callback: Optional[Callable[[], str]] = None,
+        get_history_counts_callback: Optional[Callable[[], Tuple[int, int]]] = None,
     ):
         self.on_process = on_process_callback
         self.on_undo = on_undo_callback
+        self.on_redo = on_redo_callback
+        self.on_scope_check = on_scope_check_callback
+        self.get_history_counts = get_history_counts_callback
+        self.on_history_sync: Optional[Callable[[], None]] = None
+
         self.root: Optional[tk.Tk] = None
         self.is_visible = False
         self.is_running = False
 
-        # Single variable: pause duration between words
         self.var_pause_duration = None
 
-        # Widgets
         self.btn_remove = None
         self.btn_undo = None
+        self.btn_redo = None
+        self.lbl_scope = None
         self.lbl_status = None
         self.lbl_stats = None
         self.progress_bar = None
+
+    def set_history_sync_callback(self, cb: Callable[[], None]) -> None:
+        self.on_history_sync = cb
 
     def build(self) -> DarkSilenceRemoverUI:
         """Constructs the minimal Tkinter UI window."""
@@ -65,28 +73,34 @@ class DarkSilenceRemoverUI:
         root.resizable(False, False)
         root.attributes("-topmost", True)
 
-        # Window controls
         root.protocol("WM_DELETE_WINDOW", self.hide)
         root.bind("<Escape>", lambda event: self.hide())
         root.bind("<Return>", lambda event: self._on_remove_clicked())
-        root.bind("<Control-z>", lambda event: self._on_undo_clicked())
-        root.bind("<Control-Z>", lambda event: self._on_undo_clicked())
 
-        # Support Russian layout for Ctrl+Z (VK_Z keycode 90)
+        # Unified Ctrl+Z / Ctrl+Shift+Z handler (works on EN & RU layouts without double-firing)
         def _on_key(event):
-            if (event.state & 4) and event.keycode == 90:
-                self._on_undo_clicked()
+            ctrl = bool(event.state & 4)
+            shift = bool(event.state & 1)
+            if not ctrl:
+                return None
+            if event.keycode == 90:  # Z / Я
+                if shift:
+                    self._on_redo_clicked()
+                else:
+                    self._on_undo_clicked()
                 return "break"
+            return None
 
         root.bind("<KeyPress>", _on_key)
+        root.bind("<FocusIn>", lambda event: self.refresh_scope())
         self.root = root
 
-        # Single variable: default pause 0.25 seconds
         self.var_pause_duration = tk.DoubleVar(value=0.25)
 
         self._apply_styles()
         self._build_layout()
         self._center_window()
+        self._refresh_history_buttons()
 
         root.withdraw()
         return self
@@ -157,7 +171,6 @@ class DarkSilenceRemoverUI:
         container = ttk.Frame(self.root, style="Main.TFrame", padding=(14, 10, 14, 10))
         container.pack(fill=tk.BOTH, expand=True)
 
-        # Header
         header_frame = ttk.Frame(container, style="Main.TFrame")
         header_frame.pack(fill=tk.X, pady=(0, 8))
 
@@ -169,11 +182,11 @@ class DarkSilenceRemoverUI:
 
         ttk.Label(
             header_frame,
-            text="AI 21",
+            text="Whisper AI",
             style="Badge.TLabel",
         ).pack(side=tk.RIGHT)
 
-        # 1. Main Big Button: Remove Silence & Noise
+        # 1. Main Big Button
         self.btn_remove = tk.Button(
             container,
             text="▶   Удалить тишину и шумы (Enter)",
@@ -190,10 +203,13 @@ class DarkSilenceRemoverUI:
         )
         self.btn_remove.pack(fill=tk.X, pady=(0, 4))
 
-        # Secondary Undo Button
+        # 2. Undo & Redo Row
+        history_row = ttk.Frame(container, style="Main.TFrame")
+        history_row.pack(fill=tk.X, pady=(0, 8))
+
         self.btn_undo = tk.Button(
-            container,
-            text="↩   Отменить нарезку (Ctrl + Z)",
+            history_row,
+            text="↩  Отменить (Ctrl+Z)",
             font=("Segoe UI", 8),
             bg="#2a2a2a",
             fg="#888888",
@@ -201,14 +217,31 @@ class DarkSilenceRemoverUI:
             activeforeground="white",
             relief=tk.FLAT,
             cursor="arrow",
-            padx=8,
+            padx=6,
             pady=3,
             state=tk.DISABLED,
             command=self._on_undo_clicked,
         )
-        self.btn_undo.pack(fill=tk.X, pady=(0, 8))
+        self.btn_undo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
 
-        # 2. Single Setting Card: Pause Duration
+        self.btn_redo = tk.Button(
+            history_row,
+            text="↪  Вернуть (Ctrl+Shift+Z)",
+            font=("Segoe UI", 8),
+            bg="#2a2a2a",
+            fg="#888888",
+            activebackground=self.BTN_UNDO_HOVER,
+            activeforeground="white",
+            relief=tk.FLAT,
+            cursor="arrow",
+            padx=6,
+            pady=3,
+            state=tk.DISABLED,
+            command=self._on_redo_clicked,
+        )
+        self.btn_redo.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(3, 0))
+
+        # 3. Single Setting Card: Pause Duration
         card = ttk.Frame(container, style="Card.TFrame", padding=(10, 6, 10, 6))
         card.pack(fill=tk.X, pady=(0, 6))
 
@@ -249,13 +282,21 @@ class DarkSilenceRemoverUI:
 
         ttk.Label(
             card,
-            text="Паузы, шумы и долгое 'ааа' длиннее этого значения вырезаются",
+            text="Паузы длиннее порога, писки, щелчки и вздохи удаляются",
             style="CardMuted.TLabel",
         ).pack(anchor=tk.W)
 
         # Status and Progress Bar
         bottom_frame = ttk.Frame(container, style="Main.TFrame")
         bottom_frame.pack(fill=tk.X, side=tk.BOTTOM)
+
+        self.lbl_scope = ttk.Label(
+            bottom_frame,
+            text="",
+            style="Muted.TLabel",
+            foreground="#64b5f6",
+        )
+        self.lbl_scope.pack(anchor=tk.W)
 
         self.lbl_stats = ttk.Label(
             bottom_frame,
@@ -300,6 +341,22 @@ class DarkSilenceRemoverUI:
                 ctypes.windll.user32.SetForegroundWindow(hwnd)
             except Exception:
                 pass
+            self.refresh_scope()
+            self._refresh_history_buttons()
+
+    def refresh_scope(self) -> None:
+        if not self.on_scope_check or not self.root or self.is_running:
+            return
+
+        def _bg():
+            try:
+                text = self.on_scope_check()
+                if self.root and not self.is_running:
+                    self.root.after(0, lambda: self.lbl_scope.configure(text=text))
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg, daemon=True).start()
 
     def hide(self) -> None:
         if self.root:
@@ -329,83 +386,122 @@ class DarkSilenceRemoverUI:
         if self.root:
             self.root.after(0, lambda: self.progress_bar.configure(value=percent))
 
-    def _enable_undo(self, enabled: bool) -> None:
-        if not self.btn_undo or not self.root:
+    def _set_btn_state(self, btn: tk.Button, enabled: bool) -> None:
+        if not btn:
             return
         if enabled:
-            self.btn_undo.configure(
+            btn.configure(
                 state=tk.NORMAL,
                 bg=self.BTN_UNDO_ACTIVE,
                 fg="white",
                 cursor="hand2",
             )
         else:
-            self.btn_undo.configure(
+            btn.configure(
                 state=tk.DISABLED,
                 bg="#2a2a2a",
                 fg="#888888",
                 cursor="arrow",
             )
 
-    def _on_undo_clicked(self) -> None:
-        if self.is_running or not self.on_undo:
+    def _refresh_history_buttons(self) -> None:
+        if not self.root:
             return
-        if str(self.btn_undo["state"]) == str(tk.DISABLED):
+        undo_cnt, redo_cnt = (0, 0)
+        if self.get_history_counts:
+            try:
+                undo_cnt, redo_cnt = self.get_history_counts()
+            except Exception:
+                pass
+        if self.btn_undo:
+            self.btn_undo.configure(text=f"↩  Отменить (Ctrl+Z){f' [{undo_cnt}]' if undo_cnt > 1 else ''}")
+            self._set_btn_state(self.btn_undo, undo_cnt > 0 and not self.is_running)
+        if self.btn_redo:
+            self.btn_redo.configure(text=f"↪  Вернуть (Ctrl+Shift+Z){f' [{redo_cnt}]' if redo_cnt > 1 else ''}")
+            self._set_btn_state(self.btn_redo, redo_cnt > 0 and not self.is_running)
+        if self.on_history_sync:
+            self.on_history_sync()
+
+    def _run_history_action(self, action_cb: Optional[Callable[..., dict]], start_msg: str, success_stat: str) -> None:
+        if self.is_running or not action_cb:
             return
 
         self.is_running = True
-        self._enable_undo(False)
+        self._set_btn_state(self.btn_undo, False)
+        self._set_btn_state(self.btn_redo, False)
         self.btn_remove.configure(state=tk.DISABLED)
-        self.set_status("Отмена: восстановление исходного клипа...")
+        self.set_status(start_msg)
         self.set_progress(30.0)
 
-        def _undo_worker():
+        def _worker():
             try:
-                res = self.on_undo(
+                res = action_cb(
                     progress_cb=lambda pct, msg: (self.set_progress(pct), self.set_status(msg))
                 )
                 if res.get("status") == "success":
-                    self.set_stats("↩ Исходный целый клип полностью восстановлен!")
+                    self.set_stats(success_stat)
                     self.set_status("Готово")
                     self.set_progress(100.0)
                 else:
-                    self.set_status(res.get("message", "Ошибка отмены."))
+                    self.set_status(res.get("message", "Не удалось выполнить."))
                     self.set_progress(0.0)
             except Exception as e:
-                self.set_status(f"❌ Ошибка отмены: {e}")
+                self.set_status(f"❌ Ошибка: {e}")
                 self.set_progress(0.0)
             finally:
-                self.is_running = False
-                self.root.after(
-                    0,
-                    lambda: self.btn_remove.configure(
-                        state=tk.NORMAL, text="▶   Удалить тишину и шумы (Enter)"
-                    ),
-                )
+                def _finish_history_ui():
+                    self.is_running = False
+                    self.btn_remove.configure(state=tk.NORMAL, text="▶   Удалить тишину и шумы (Enter)")
+                    self._refresh_history_buttons()
+                    self.refresh_scope()
 
-        threading.Thread(target=_undo_worker, daemon=True).start()
+                self.root.after(0, _finish_history_ui)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_undo_clicked(self) -> None:
+        if self.btn_undo and str(self.btn_undo["state"]) == str(tk.DISABLED):
+            return
+        self._run_history_action(
+            self.on_undo,
+            "Отмена: возврат исходного состояния...",
+            "↩ Изменения отменены (Ctrl+Shift+Z — вернуть обратно)",
+        )
+
+    def _on_redo_clicked(self) -> None:
+        if self.btn_redo and str(self.btn_redo["state"]) == str(tk.DISABLED):
+            return
+        self._run_history_action(
+            self.on_redo,
+            "Возврат: повторное применение нарезки...",
+            "↪ Нарезка возвращена обратно",
+        )
 
     def _on_remove_clicked(self) -> None:
         if self.is_running:
             return
         self.is_running = True
-        self.btn_remove.configure(state=tk.DISABLED, text="⏳  Анализ и нарезка...")
-        self._enable_undo(False)
+        self.btn_remove.configure(state=tk.DISABLED, text="⏳  Фоновый анализ и нарезка...")
+        self._set_btn_state(self.btn_undo, False)
+        self._set_btn_state(self.btn_redo, False)
         self.set_stats("")
-        self.set_status("Анализ нейросетью...")
+        self.set_status("Чтение аудио с диска в фоне...")
         self.set_progress(5.0)
 
-        # Pause duration in milliseconds
         pause_ms = int(float(self.var_pause_duration.get()) * 1000)
         settings = {
             "min_silence_ms": pause_ms,
-            "threshold": 0.45,  # Balanced Silero VAD threshold (detects words, rejects noise)
-            "pad_before_ms": 70,  # 0.07s pre-roll (protects start of words)
-            "pad_after_ms": 90,   # 0.09s post-roll (protects word endings)
-            "cut_hesitations": True,  # Cuts long monotone "aaaa", "eeee", "mmmm" > 0.6s
+            "threshold": 0.40,
+            "pad_before_ms": 70,
+            "pad_after_ms": 85,
+            "filter_breaths": True,
+            "cut_hesitations": True,
+            "cut_coughs": True,
+            "use_whisper": True,
+            "language": "ru",
+            "whisper_size": "small",
         }
 
-        # Launch background worker thread
         threading.Thread(
             target=self._worker_thread,
             args=(settings,),
@@ -423,9 +519,8 @@ class DarkSilenceRemoverUI:
                 sec = result.get("silence_sec", 0.0)
                 segs = result.get("segments_count", 0)
                 self.set_stats(f"✅ Удалено {sec:.1f} с мусора и тишины ({segs} сегм.)")
-                self.set_status("Готово! Для отмены нажмите Ctrl+Z.")
+                self.set_status("Готово! Отменить: Ctrl+Z • Вернуть: Ctrl+Shift+Z")
                 self.set_progress(100.0)
-                self.root.after(0, lambda: self._enable_undo(True))
             else:
                 msg = result.get("message", "Завершено.")
                 self.set_status(msg)
@@ -436,10 +531,12 @@ class DarkSilenceRemoverUI:
             self.set_status(f"❌ Ошибка: {err_msg}")
             self.set_progress(0.0)
         finally:
-            self.is_running = False
-            self.root.after(
-                0,
-                lambda: self.btn_remove.configure(
+            def _finish_worker_ui():
+                self.is_running = False
+                self.btn_remove.configure(
                     state=tk.NORMAL, text="▶   Удалить тишину и шумы (Enter)"
-                ),
-            )
+                )
+                self._refresh_history_buttons()
+                self.refresh_scope()
+
+            self.root.after(0, _finish_worker_ui)

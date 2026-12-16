@@ -1,11 +1,12 @@
 $wsh = New-Object -ComObject WScript.Shell
 
+$projectDir = $PSScriptRoot
 $desktop = [Environment]::GetFolderPath('Desktop')
 $lnkPath = Join-Path $desktop 'Silence Remover AI.lnk'
 $sc = $wsh.CreateShortcut($lnkPath)
 $sc.TargetPath = 'C:\Users\admin\AppData\Local\Programs\Python\Python313\pythonw.exe'
-$sc.Arguments = '"C:\Users\admin\.gemini\antigravity\scratch\davinci-silence-remover\src\main.py"'
-$sc.WorkingDirectory = 'C:\Users\admin\.gemini\antigravity\scratch\davinci-silence-remover'
+$sc.Arguments = '"' + (Join-Path $projectDir 'src\main.py') + '"'
+$sc.WorkingDirectory = $projectDir
 $sc.IconLocation = 'C:\Program Files\Blackmagic Design\DaVinci Resolve\Resolve.exe,0'
 $sc.Description = 'DaVinci Resolve Silence Remover AI'
 $sc.Save()

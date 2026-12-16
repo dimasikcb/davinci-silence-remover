@@ -2,6 +2,8 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.log
+history.json
+history.json.tmp
 venv/
 .venv/
 env/

@@ -8,6 +8,7 @@ Always returns 1D numpy array (float32, 16000 Hz, mono).
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import struct
 import tempfile
@@ -31,7 +32,11 @@ def load_audio(
     if not os.path.isfile(file_path):
         raise FileNotFoundError(f"Файл медиа не найден: {file_path}")
 
-    # Method 1: PyAV (blazing fast, in-memory)
+    start_sec = max(0.0, float(start_sec))
+    if duration_sec is not None and duration_sec <= 0:
+        return np.zeros(0, dtype=np.float32)
+
+    # Method 1: PyAV (fast, in-memory)
     try:
         return _load_audio_pyav(file_path, start_sec, duration_sec, target_sr)
     except Exception as av_err:
@@ -43,7 +48,7 @@ def load_audio(
                 f"Не удалось прочитать аудио из {file_path}.\n"
                 f"PyAV ошибка: {av_err}\n"
                 f"ffmpeg ошибка: {ff_err}"
-            )
+            ) from ff_err
 
 
 def _load_audio_pyav(
@@ -54,52 +59,87 @@ def _load_audio_pyav(
 ) -> np.ndarray:
     import av
 
-    container = av.open(file_path)
-    if not container.streams.audio:
-        raise ValueError("В медиафайле нет аудиодорожки.")
+    with av.open(file_path) as container:
+        if not container.streams.audio:
+            raise ValueError("В медиафайле нет аудиодорожки.")
 
-    stream = container.streams.audio[0]
-    resampler = av.AudioResampler(format="fltp", layout="mono", rate=target_sr)
+        stream = container.streams.audio[0]
+        resampler = av.AudioResampler(format="fltp", layout="mono", rate=target_sr)
 
-    # Fast seek if starting beyond 1 second
-    if start_sec > 1.0:
-        # Seek near keyframe before start_sec
-        seek_pts = int(start_sec / stream.time_base)
-        container.seek(seek_pts, stream=stream, backward=True)
+        time_base = float(stream.time_base) if stream.time_base is not None else (
+            1.0 / float(stream.sample_rate or target_sr)
+        )
+        stream_start_sec = (
+            float(stream.start_time) * time_base
+            if stream.start_time is not None
+            else 0.0
+        )
 
-    max_samples = int(duration_sec * target_sr) if duration_sec is not None else None
-    collected_chunks = []
-    total_samples = 0
-    discard_samples = int(start_sec * target_sr)
+        # Seek slightly before start_sec to ensure decoder/resampler primes cleanly
+        if start_sec > 1.0:
+            seek_sec = max(0.0, start_sec - 0.5)
+            seek_pts = int((stream_start_sec + seek_sec) / time_base)
+            container.seek(seek_pts, stream=stream, backward=True)
 
-    current_sample_cursor = 0
+        max_samples = (
+            int(round(duration_sec * target_sr)) if duration_sec is not None else None
+        )
+        collected_chunks: list[np.ndarray] = []
+        total_samples = 0
+        running_time_sec: Optional[float] = None
 
-    for frame in container.decode(stream):
-        for r_frame in resampler.resample(frame):
-            chunk = r_frame.to_ndarray()[0]  # mono channel
-            chunk_len = len(chunk)
-            
-            # Check if we need to discard samples before start_sec (due to seek granularity)
-            if start_sec > 0:
-                frame_time = float(frame.pts * stream.time_base) if frame.pts is not None else 0.0
-                if frame_time + (chunk_len / target_sr) < start_sec:
+        def _consume_resampled(r_frames, fallback_frame_time: Optional[float]) -> bool:
+            nonlocal total_samples, running_time_sec
+            for r_frame in r_frames:
+                chunk = r_frame.to_ndarray()[0]
+                chunk_len = len(chunk)
+                if chunk_len == 0:
                     continue
-                if frame_time < start_sec:
-                    skip = int((start_sec - frame_time) * target_sr)
-                    if skip < chunk_len:
-                        chunk = chunk[skip:]
-                    else:
+
+                if r_frame.pts is not None:
+                    r_tb = float(r_frame.time_base) if r_frame.time_base is not None else (1.0 / float(target_sr))
+                    frame_start_sec = (float(r_frame.pts) * r_tb) - stream_start_sec
+                elif fallback_frame_time is not None:
+                    frame_start_sec = fallback_frame_time
+                elif running_time_sec is not None:
+                    frame_start_sec = running_time_sec
+                else:
+                    frame_start_sec = 0.0
+
+                frame_end_sec = frame_start_sec + (chunk_len / float(target_sr))
+                running_time_sec = frame_end_sec
+
+                if start_sec > 0.0:
+                    if frame_end_sec <= start_sec:
                         continue
+                    if frame_start_sec < start_sec:
+                        skip = int(round((start_sec - frame_start_sec) * target_sr))
+                        if skip >= chunk_len:
+                            continue
+                        if skip > 0:
+                            chunk = chunk[skip:]
 
-            collected_chunks.append(chunk)
-            total_samples += len(chunk)
+                collected_chunks.append(chunk.astype(np.float32, copy=False))
+                total_samples += len(chunk)
+                if max_samples is not None and total_samples >= max_samples:
+                    return True
+            return False
 
-            if max_samples is not None and total_samples >= max_samples:
+        reached_limit = False
+        for frame in container.decode(stream):
+            frame_time_sec: Optional[float] = None
+            if frame.pts is not None:
+                frame_time_sec = (float(frame.pts) * time_base) - stream_start_sec
+            elif running_time_sec is not None:
+                frame_time_sec = running_time_sec
+
+            if _consume_resampled(resampler.resample(frame), frame_time_sec):
+                reached_limit = True
                 break
-        if max_samples is not None and total_samples >= max_samples:
-            break
 
-    container.close()
+        # Flush buffered samples from resampler at EOF
+        if not reached_limit:
+            _consume_resampled(resampler.resample(None), running_time_sec)
 
     if not collected_chunks:
         return np.zeros(0, dtype=np.float32)
@@ -108,7 +148,18 @@ def _load_audio_pyav(
     if max_samples is not None and len(audio) > max_samples:
         audio = audio[:max_samples]
 
-    return audio.astype(np.float32)
+    return audio.astype(np.float32, copy=False)
+
+
+def _find_ffmpeg() -> str:
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return "ffmpeg"
 
 
 def _load_audio_ffmpeg(
@@ -117,15 +168,25 @@ def _load_audio_ffmpeg(
     duration_sec: Optional[float],
     target_sr: int,
 ) -> np.ndarray:
-    ffmpeg_exe = "ffmpeg"
-    tmp_wav = tempfile.mktemp(suffix=".wav")
+    ffmpeg_exe = _find_ffmpeg()
+    fd, tmp_wav = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
     try:
         cmd = [ffmpeg_exe, "-y"]
-        if start_sec > 0:
-            cmd += ["-ss", str(start_sec)]
-        cmd += ["-i", file_path]
+        if start_sec > 0.0:
+            # Fast coarse seek followed by accurate output seek for exact framing
+            coarse = max(0.0, start_sec - 2.0)
+            fine = start_sec - coarse
+            if coarse > 0.0:
+                cmd += ["-ss", f"{coarse:.6f}"]
+            cmd += ["-i", file_path]
+            if fine > 0.0:
+                cmd += ["-ss", f"{fine:.6f}"]
+        else:
+            cmd += ["-i", file_path]
+
         if duration_sec is not None:
-            cmd += ["-t", str(duration_sec)]
+            cmd += ["-t", f"{duration_sec:.6f}"]
         cmd += ["-vn", "-acodec", "pcm_s16le", "-ar", str(target_sr), "-ac", "1", tmp_wav]
 
         subprocess.run(
@@ -137,8 +198,10 @@ def _load_audio_ffmpeg(
 
         with wave.open(tmp_wav, "rb") as wf:
             raw = wf.readframes(wf.getnframes())
-        samples = struct.unpack(f"<{len(raw)//2}h", raw)
-        return (np.array(samples, dtype=np.float32) / 32768.0)
+        if not raw:
+            return np.zeros(0, dtype=np.float32)
+        samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+        return samples
     finally:
         if os.path.exists(tmp_wav):
             try:
