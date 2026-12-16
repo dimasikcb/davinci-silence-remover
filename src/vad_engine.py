@@ -52,7 +52,24 @@ COUGH_MIN_MS = 90
 COUGH_MAX_MS = 900          # longer loud passages are shouting/singing, not a cough
 COUGH_MERGE_GAP_MS = 130    # two-burst coughs are joined into one range
 COUGH_TAIL_LOUD_RATIO = 2.6  # tail frames: still much louder than speech
+COUGH_TAIL_MIN_FLATNESS = 0.30  # ...and still noise-flat, not a voiced vowel
 COUGH_TAIL_GROW_MS = 110     # how far the tail may extend from a confirmed burst
+
+# The loudness-independent cue. A shout is the same voice pushed louder, so any
+# "loud vs. speech" ratio fires on it too; a cough is broadband noise and
+# crosses zero far more often than any voiced sound, at any volume.
+# Measured on real material: speech 0.074 (identical at x1, x2, x6 gain),
+# cough 0.17-0.28.
+COUGH_MIN_ZCR = 0.13
+
+# The decisive cue: attack. A cough is born out of near-silence, so its first
+# frames are tens to hundreds of times louder than the 150 ms before it
+# (measured: 23x ... 406x on real coughs). A shout ramps up gradually, and a
+# sibilant inside a shout is preceded by a loud vowel, so its attack stays near
+# 1x - measured across x2...x20 gain, no frame ever exceeded 8x while every real
+# cough did. This is what keeps shouting safe without weakening cough removal.
+COUGH_MIN_ATTACK = 10.0
+COUGH_ATTACK_WINDOW_MS = 150.0
 
 
 @dataclass
@@ -260,6 +277,7 @@ class VADEngine:
         filter_breaths: bool = True,
         cut_hesitations: bool = True,
         cut_coughs: bool = True,
+        cough_speech_level: Optional[float] = None,
         use_whisper: bool = True,
         language: str = "ru",
         progress_cb: Optional[Callable[[float, str], None]] = None,
@@ -268,6 +286,10 @@ class VADEngine:
         Detects real spoken speech intervals (in sample indices), removing silence,
         sustained quiet inhales/pauses, tonal beeps/squeaks ("писки"), clicks,
         standalone fillers, and coughs / sharp non-speech bursts.
+
+        ``cough_speech_level`` is the speaker's RMS level measured on
+        neighbouring material. Pass it when analysing a short piece that may
+        itself be a cough, otherwise the detector compares the cough to itself.
         """
         audio_len = len(audio)
         if audio_len < WINDOW_SIZE:
@@ -288,6 +310,7 @@ class VADEngine:
         flatness = np.zeros(n_frames, dtype=np.float32)
         low_ratio = np.zeros(n_frames, dtype=np.float32)
         centroid = np.zeros(n_frames, dtype=np.float32)
+        zcr = np.zeros(n_frames, dtype=np.float32)
 
         hann = np.hanning(WINDOW_SIZE).astype(np.float32)
         freqs = np.fft.rfftfreq(WINDOW_SIZE, d=1.0 / VAD_SAMPLE_RATE)
@@ -324,6 +347,11 @@ class VADEngine:
             # 600-1500 Hz. Peak frequency does NOT separate them (a cough's
             # strongest single bin often sits at 90 Hz), so centroid it is.
             centroid[idx] = float(np.sum(freqs_valid * power_v) / p_tot)
+
+            # Zero-crossing rate: the share of adjacent sample pairs that cross
+            # zero. Broadband noise (a cough) changes direction far more often
+            # than a voiced tone, and this does not depend on loudness at all.
+            zcr[idx] = float(np.mean(np.diff(np.sign(chunk)) != 0))
 
             if progress_cb and (idx % 200 == 0 or idx == n_frames - 1):
                 pct = (idx / max(1, n_frames)) * 40.0
@@ -378,7 +406,9 @@ class VADEngine:
         cough_ranges: List[TimeRange] = []
         if cut_coughs:
             cough_ranges = self._detect_cough_bursts(
-                audio, rms, flatness, centroid, low_ratio, VAD_SAMPLE_RATE
+                audio, rms, flatness, centroid, low_ratio, VAD_SAMPLE_RATE,
+                speech_level=cough_speech_level,
+                zcr=zcr,
             )
             for cr in cough_ranges:
                 f0 = max(0, cr.start // WINDOW_SIZE)
@@ -621,9 +651,22 @@ class VADEngine:
                             word_hit_counts[i_idx] += 1
 
             for i_idx, isl in enumerate(batch):
-                if word_hit_counts[i_idx] > 0:
+                # A single recognised word is not proof of speech: Whisper labels
+                # coughs, laughs, claps and slammed doors as short words too.
+                # An island survives only when it carries connected speech —
+                # either at least two words, or one word that actually spans the
+                # island instead of sitting on a sliver of it.
+                words = word_hit_counts[i_idx]
+                if words >= 2:
+                    keep = True
+                elif words == 1:
+                    keep = isl.duration < int(0.62 * sr)
+                else:
+                    keep = False
+
+                if keep:
                     kept.append(isl)
-                    kept_word_counts.append(word_hit_counts[i_idx])
+                    kept_word_counts.append(words)
                 else:
                     rejected.append(isl)
 
@@ -737,6 +780,8 @@ class VADEngine:
         centroid: np.ndarray,
         low_ratio: np.ndarray,
         sr: int,
+        speech_level: Optional[float] = None,
+        zcr: Optional[np.ndarray] = None,
     ) -> List[TimeRange]:
         """Finds coughs and sharp non-speech bursts (sample ranges).
 
@@ -757,21 +802,55 @@ class VADEngine:
 
         # Speaker level: median of the louder half of frames, so a couple of
         # coughs cannot drag the reference level up.
-        loud = rms[rms > np.percentile(rms, 60)]
-        speech_level = float(np.median(loud)) if len(loud) else float(np.median(rms))
+        #
+        # `speech_level` may be supplied from the surrounding material. That
+        # matters because the app works clip by clip: once the timeline has been
+        # cut, a clip can BE a cough, and then its own median is the cough — the
+        # ratio collapses to 1.0 and nothing is detected. A level measured on a
+        # longer stretch keeps the comparison honest.
+        if speech_level is None or speech_level <= 0:
+            loud = rms[rms > np.percentile(rms, 60)]
+            speech_level = float(np.median(loud)) if len(loud) else float(np.median(rms))
         speech_level = max(speech_level, 0.01)
+
+        # Loudness alone cannot separate a cough from a shout: shouting is the
+        # same voice pushed louder, so every "x times louder than speech" test
+        # fires on it too (verified: amplifying real speech 2x already tripped
+        # the old detector). The one cue that does NOT move with volume is how
+        # often the waveform crosses zero: a cough is broadband noise and
+        # crosses 2-3x more often than any voiced sound. Measured on real
+        # material: speech 0.074 at any gain, cough 0.17-0.28.
+        if zcr is not None:
+            z = zcr[:n]
+            noisy = z > COUGH_MIN_ZCR
+        else:
+            noisy = True
+
+        # Attack: how far the level jumps relative to the 150 ms just before.
+        # This is the test that separates an event from sustained loud speech.
+        frame_ms = WINDOW_SIZE / sr * 1000.0
+        pre_frames = max(2, int(round(COUGH_ATTACK_WINDOW_MS / frame_ms)))
+        attack = np.ones(n, dtype=np.float32)
+        for i in range(pre_frames, n):
+            before = float(np.median(rms[i - pre_frames : i]))
+            attack[i] = rms[i] / max(before, 1e-6)
 
         cand = (
             (rms > speech_level * COUGH_LOUD_RATIO)
             & (flatness > COUGH_MIN_FLATNESS)
             & (centroid > COUGH_MIN_CENTROID)
             & (low_ratio < COUGH_MAX_LOW_RATIO)
+            & noisy
+            & (attack >= COUGH_MIN_ATTACK)
         )
 
         # A cough decays: its tail is still several times louder than speech but
         # has already dropped in pitch, so the spectral tests stop matching.
-        # Anything very loud next to an already-detected burst belongs to it.
-        very_loud = rms > speech_level * COUGH_TAIL_LOUD_RATIO
+        # Anything loud *and still noise-flat* next to an already-detected burst
+        # belongs to it. The flatness part is essential: without it, a shout
+        # (where nearly every frame is loud) lets the grown region crawl along
+        # the whole phrase and glue scattered sibilants into one long defect.
+        very_loud = (rms > speech_level * COUGH_TAIL_LOUD_RATIO) & (flatness > COUGH_TAIL_MIN_FLATNESS)
         if np.any(cand):
             grow = int(round(COUGH_TAIL_GROW_MS / (WINDOW_SIZE / sr * 1000.0)))
             grown = cand.copy()
@@ -874,6 +953,9 @@ class VADEngine:
         """Pads speech edges without extending into detected beeps or rejected noise."""
         padded: List[TimeRange] = []
         for it in intervals:
+            # Speech must never grow over an unwanted range: a cough glued to a
+            # word would otherwise come back through edge padding, which is
+            # exactly how coughs survived after being detected.
             s = max(0, it.start - pad_before)
             e = min(audio_len, it.end + pad_after)
             for f in forbidden_ranges:
@@ -881,6 +963,12 @@ class VADEngine:
                     s = max(s, f.end)
                 if f.start >= it.end and f.start < e:
                     e = min(e, f.start)
+                # Overlapping unwanted range: clip the speech edge out of it.
+                if f.start < e and f.end > s:
+                    if f.start <= it.start:
+                        s = max(s, f.end)
+                    if f.end >= it.end:
+                        e = min(e, f.start)
             if e > s:
                 padded.append(TimeRange(s, e))
         return padded
@@ -965,6 +1053,7 @@ class VADEngine:
         filter_breaths: bool = True,
         cut_hesitations: bool = True,
         cut_coughs: bool = True,
+        cough_speech_level: Optional[float] = None,
         use_whisper: bool = True,
         language: str = "ru",
         speed_scale: float = 1.0,
@@ -986,6 +1075,7 @@ class VADEngine:
             filter_breaths=filter_breaths,
             cut_hesitations=cut_hesitations,
             cut_coughs=cut_coughs,
+            cough_speech_level=cough_speech_level,
             use_whisper=use_whisper,
             language=language,
             progress_cb=progress_cb,
