@@ -44,7 +44,7 @@ if sys.stderr is None:
 from src.resolve_api import ResolveTimeline, ClipMeta
 from src.audio_loader import load_audio
 from src.otio_audio import OTIOAudioResolver
-from src.vad_engine import VADEngine, TimeRange
+from src.vad_engine import VADEngine, TimeRange, OperationCancelled
 from src.editor import TimelineEditor, clip_meta_key
 from src.ui import DarkSilenceRemoverUI
 
@@ -150,6 +150,19 @@ def _load_clip_audio(
                 start_sec=clip_start_sec,
                 duration_sec=clip_dur_sec,
             )
+            # A direct read can come back shorter than the clip when the source
+            # file genuinely ends earlier. Do NOT swap in the OTIO result for
+            # that: OTIO pads the missing tail with digital silence, which reads
+            # as "all silence" to the engine, drags the speech level down and can
+            # trim real speech. A short read is honest — analyse what exists and
+            # report the gap instead of inventing zeros.
+            have_sec = len(audio) / 16000.0
+            if have_sec + 0.5 < clip_dur_sec and progress_cb:
+                progress_cb(
+                    16.0,
+                    f"Внимание: исходный файл короче клипа на "
+                    f"{clip_dur_sec - have_sec:.1f} с — хвост без аудио",
+                )
             return _apply_positive_clip_gain(audio, clip.audio_volume_db), 1.0
         except ValueError:
             pass
@@ -301,64 +314,161 @@ def _pick_primary_timeline_track(rtl: ResolveTimeline, all_track_clips: dict) ->
     return []
 
 
-def run_silence_removal_pipeline(settings: dict, progress_cb=None) -> dict:
+def run_silence_removal_pipeline(
+    settings: dict,
+    progress_cb=None,
+    cancel_event: Optional[threading.Event] = None,
+) -> dict:
     """
     Main execution pipeline using Hybrid Silero VAD v5 + Spectral Anti-Beep + Whisper small.
     Reads audio directly from disk files silently in the background (no Deliver render).
     """
+    def _check_cancel() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise OperationCancelled("Нарезка остановлена пользователем.")
+
     with _resolve_lock:
-        if progress_cb:
-            progress_cb(5.0, "Подключение к DaVinci Resolve...")
-
-        rtl = ResolveTimeline()
-        fps = rtl.fps
-        all_track_clips = rtl.get_all_clips()
-        otio_resolver = OTIOAudioResolver(rtl)
-
-        vad = VADEngine(whisper_size=str(settings.get("whisper_size", "small")))
-        threshold = float(settings.get("threshold", 0.40))
-        min_silence_ms = int(settings.get("min_silence_ms", 250))
-        pad_before_ms = int(settings.get("pad_before_ms", 70))
-        pad_after_ms = int(settings.get("pad_after_ms", 85))
-        filter_breaths = bool(settings.get("filter_breaths", True))
-        cut_hesitations = bool(settings.get("cut_hesitations", True))
-        cut_coughs = bool(settings.get("cut_coughs", True))
-        use_whisper = bool(settings.get("use_whisper", True))
-        language = str(settings.get("language", "ru"))
-
-        selected_clips = _match_selected_clips(rtl, all_track_clips)
-
-        if selected_clips:
-            units = _group_selected_into_analysis_units(selected_clips)
+        try:
+            _check_cancel()
             if progress_cb:
-                progress_cb(12.0, f"Выделено клипов: {len(selected_clips)} ({len(units)} блок.). Чтение с диска...")
+                progress_cb(5.0, "Подключение к DaVinci Resolve...")
 
-            silence_by_clip_key: Dict[str, List[TimeRange]] = {}
+            rtl = ResolveTimeline()
+            fps = rtl.fps
+            all_track_clips = rtl.get_all_clips()
+            otio_resolver = OTIOAudioResolver(rtl)
+            _check_cancel()
+
+            vad = VADEngine(whisper_size=str(settings.get("whisper_size", "small")))
+            threshold = float(settings.get("threshold", 0.40))
+            min_silence_ms = int(settings.get("min_silence_ms", 250))
+            pad_before_ms = int(settings.get("pad_before_ms", 70))
+            pad_after_ms = int(settings.get("pad_after_ms", 85))
+            filter_breaths = bool(settings.get("filter_breaths", True))
+            cut_hesitations = bool(settings.get("cut_hesitations", True))
+            cut_coughs = bool(settings.get("cut_coughs", True))
+            use_whisper = bool(settings.get("use_whisper", True))
+            language = str(settings.get("language", "ru"))
+
+            selected_clips = _match_selected_clips(rtl, all_track_clips)
+
+            if selected_clips:
+                units = _group_selected_into_analysis_units(selected_clips)
+                if progress_cb:
+                    progress_cb(12.0, f"Выделено клипов: {len(selected_clips)} ({len(units)} блок.). Чтение с диска...")
+
+                silence_by_clip_key: Dict[str, List[TimeRange]] = {}
+                all_silence_ranges: List[TimeRange] = []
+                total_units = len(units)
+
+                for idx, (ref_clip, group_clips) in enumerate(units):
+                    _check_cancel()
+                    base_pct = 15.0 + (idx / max(1, total_units)) * 75.0
+                    span_pct = 75.0 / max(1, total_units)
+
+                    def _unit_progress(local_pct: float, msg: str) -> None:
+                        if progress_cb:
+                            overall = base_pct + (max(0.0, min(100.0, local_pct)) / 100.0) * span_pct
+                            prefix = f"[{idx + 1}/{total_units}] " if total_units > 1 else ""
+                            progress_cb(overall, f"{prefix}{msg}")
+
+                    audio, speed_scale = _load_clip_audio(
+                        rtl, ref_clip, all_track_clips, fps, otio_resolver, progress_cb=progress_cb
+                    )
+                    _check_cancel()
+                    if len(audio) < 512:
+                        for gc in group_clips:
+                            silence_by_clip_key[clip_meta_key(gc)] = []
+                        continue
+
+                    clip_silences = vad.get_silence_timeline_ranges(
+                        audio=audio,
+                        clip_tl_start=ref_clip.start_frame,
+                        clip_duration=ref_clip.duration,
+                        fps=fps,
+                        threshold=threshold,
+                        min_silence_ms=min_silence_ms,
+                        pad_before_ms=pad_before_ms,
+                        pad_after_ms=pad_after_ms,
+                        filter_breaths=filter_breaths,
+                        cut_hesitations=cut_hesitations,
+                        cut_coughs=cut_coughs,
+                        use_whisper=use_whisper,
+                        language=language,
+                        speed_scale=speed_scale,
+                        progress_cb=_unit_progress,
+                        cancel_event=cancel_event,
+                    )
+                    _check_cancel()
+                    all_silence_ranges.extend(clip_silences)
+                    for gc in group_clips:
+                        silence_by_clip_key[clip_meta_key(gc)] = clip_silences
+
+                if not all_silence_ranges:
+                    return {"status": "no_silence", "message": "В выделенных клипах тишина и шумы не найдены."}
+
+                editor = TimelineEditor(rtl)
+                out = editor.apply_silence_removal(
+                    all_track_clips=all_track_clips,
+                    silence_ranges=all_silence_ranges,
+                    target_clip_metas=selected_clips,
+                    silence_ranges_by_clip_key=silence_by_clip_key,
+                    apply_fades=False,
+                    fade_frames=0,
+                    progress_cb=progress_cb,
+                    cancel_event=cancel_event,
+                )
+                _update_hotkey_state_from_rtl(rtl)
+                return out
+
+            mark_range = rtl.get_mark_in_out_range()
+            reference_clips = _pick_primary_timeline_track(rtl, all_track_clips)
+            if not reference_clips:
+                raise RuntimeError("На таймлайне не найдено ни одного клипа.")
+
+            target_clips: Optional[List[ClipMeta]] = None
+            if mark_range is not None:
+                m_in, m_out = mark_range
+                reference_clips = [c for c in reference_clips if c.end_frame > m_in and c.start_frame < m_out]
+                if not reference_clips:
+                    raise RuntimeError("В отмеченном диапазоне In–Out нет клипов для анализа.")
+                target_clips = [
+                    c
+                    for clist in all_track_clips.values()
+                    for c in clist
+                    if c.end_frame > m_in and c.start_frame < m_out
+                ]
+                if progress_cb:
+                    progress_cb(12.0, f"Анализ диапазона In–Out ({len(reference_clips)} клип(ов))...")
+            else:
+                if progress_cb:
+                    progress_cb(12.0, f"Анализ таймлайна ({len(reference_clips)} клип(ов))...")
+
             all_silence_ranges: List[TimeRange] = []
-            total_units = len(units)
+            total_clips = len(reference_clips)
 
-            for idx, (ref_clip, group_clips) in enumerate(units):
-                base_pct = 15.0 + (idx / max(1, total_units)) * 75.0
-                span_pct = 75.0 / max(1, total_units)
+            for idx, clip in enumerate(reference_clips):
+                _check_cancel()
+                base_pct = 15.0 + (idx / max(1, total_clips)) * 75.0
+                span_pct = 75.0 / max(1, total_clips)
 
-                def _unit_progress(local_pct: float, msg: str) -> None:
+                def _clip_progress(local_pct: float, msg: str) -> None:
                     if progress_cb:
                         overall = base_pct + (max(0.0, min(100.0, local_pct)) / 100.0) * span_pct
-                        prefix = f"[{idx + 1}/{total_units}] " if total_units > 1 else ""
+                        prefix = f"[{idx + 1}/{total_clips}] " if total_clips > 1 else ""
                         progress_cb(overall, f"{prefix}{msg}")
 
                 audio, speed_scale = _load_clip_audio(
-                    rtl, ref_clip, all_track_clips, fps, otio_resolver, progress_cb=progress_cb
+                    rtl, clip, all_track_clips, fps, otio_resolver, progress_cb=progress_cb
                 )
+                _check_cancel()
                 if len(audio) < 512:
-                    for gc in group_clips:
-                        silence_by_clip_key[clip_meta_key(gc)] = []
                     continue
 
-                clip_silences = vad.get_silence_timeline_ranges(
+                silence_ranges = vad.get_silence_timeline_ranges(
                     audio=audio,
-                    clip_tl_start=ref_clip.start_frame,
-                    clip_duration=ref_clip.duration,
+                    clip_tl_start=clip.start_frame,
+                    clip_duration=clip.duration,
                     fps=fps,
                     threshold=threshold,
                     min_silence_ms=min_silence_ms,
@@ -370,112 +480,41 @@ def run_silence_removal_pipeline(settings: dict, progress_cb=None) -> dict:
                     use_whisper=use_whisper,
                     language=language,
                     speed_scale=speed_scale,
-                    progress_cb=_unit_progress,
+                    progress_cb=_clip_progress,
+                    cancel_event=cancel_event,
                 )
-                all_silence_ranges.extend(clip_silences)
-                for gc in group_clips:
-                    silence_by_clip_key[clip_meta_key(gc)] = clip_silences
+                _check_cancel()
+
+                if mark_range is not None:
+                    m_in, m_out = mark_range
+                    for sr in silence_ranges:
+                        cs = max(m_in, sr.start)
+                        ce = min(m_out, sr.end)
+                        if ce > cs:
+                            all_silence_ranges.append(TimeRange(cs, ce))
+                else:
+                    all_silence_ranges.extend(silence_ranges)
 
             if not all_silence_ranges:
-                return {"status": "no_silence", "message": "В выделенных клипах тишина и шумы не найдены."}
+                return {"status": "no_silence", "message": "Тишина и лишние звуки не обнаружены (чистая речь)."}
 
             editor = TimelineEditor(rtl)
             out = editor.apply_silence_removal(
                 all_track_clips=all_track_clips,
                 silence_ranges=all_silence_ranges,
-                target_clip_metas=selected_clips,
-                silence_ranges_by_clip_key=silence_by_clip_key,
+                target_clip_metas=target_clips,
                 apply_fades=False,
                 fade_frames=0,
                 progress_cb=progress_cb,
+                cancel_event=cancel_event,
             )
             _update_hotkey_state_from_rtl(rtl)
             return out
-
-        mark_range = rtl.get_mark_in_out_range()
-        reference_clips = _pick_primary_timeline_track(rtl, all_track_clips)
-        if not reference_clips:
-            raise RuntimeError("На таймлайне не найдено ни одного клипа.")
-
-        target_clips: Optional[List[ClipMeta]] = None
-        if mark_range is not None:
-            m_in, m_out = mark_range
-            reference_clips = [c for c in reference_clips if c.end_frame > m_in and c.start_frame < m_out]
-            if not reference_clips:
-                raise RuntimeError("В отмеченном диапазоне In–Out нет клипов для анализа.")
-            target_clips = [
-                c
-                for clist in all_track_clips.values()
-                for c in clist
-                if c.end_frame > m_in and c.start_frame < m_out
-            ]
-            if progress_cb:
-                progress_cb(12.0, f"Анализ диапазона In–Out ({len(reference_clips)} клип(ов))...")
-        else:
-            if progress_cb:
-                progress_cb(12.0, f"Анализ таймлайна ({len(reference_clips)} клип(ов))...")
-
-        all_silence_ranges: List[TimeRange] = []
-        total_clips = len(reference_clips)
-
-        for idx, clip in enumerate(reference_clips):
-            base_pct = 15.0 + (idx / max(1, total_clips)) * 75.0
-            span_pct = 75.0 / max(1, total_clips)
-
-            def _clip_progress(local_pct: float, msg: str) -> None:
-                if progress_cb:
-                    overall = base_pct + (max(0.0, min(100.0, local_pct)) / 100.0) * span_pct
-                    prefix = f"[{idx + 1}/{total_clips}] " if total_clips > 1 else ""
-                    progress_cb(overall, f"{prefix}{msg}")
-
-            audio, speed_scale = _load_clip_audio(
-                rtl, clip, all_track_clips, fps, otio_resolver, progress_cb=progress_cb
-            )
-            if len(audio) < 512:
-                continue
-
-            silence_ranges = vad.get_silence_timeline_ranges(
-                audio=audio,
-                clip_tl_start=clip.start_frame,
-                clip_duration=clip.duration,
-                fps=fps,
-                threshold=threshold,
-                min_silence_ms=min_silence_ms,
-                pad_before_ms=pad_before_ms,
-                pad_after_ms=pad_after_ms,
-                filter_breaths=filter_breaths,
-                cut_hesitations=cut_hesitations,
-                cut_coughs=cut_coughs,
-                use_whisper=use_whisper,
-                language=language,
-                speed_scale=speed_scale,
-                progress_cb=_clip_progress,
-            )
-
-            if mark_range is not None:
-                m_in, m_out = mark_range
-                for sr in silence_ranges:
-                    cs = max(m_in, sr.start)
-                    ce = min(m_out, sr.end)
-                    if ce > cs:
-                        all_silence_ranges.append(TimeRange(cs, ce))
-            else:
-                all_silence_ranges.extend(silence_ranges)
-
-        if not all_silence_ranges:
-            return {"status": "no_silence", "message": "Тишина и лишние звуки не обнаружены (чистая речь)."}
-
-        editor = TimelineEditor(rtl)
-        out = editor.apply_silence_removal(
-            all_track_clips=all_track_clips,
-            silence_ranges=all_silence_ranges,
-            target_clip_metas=target_clips,
-            apply_fades=False,
-            fade_frames=0,
-            progress_cb=progress_cb,
-        )
-        _update_hotkey_state_from_rtl(rtl)
-        return out
+        except OperationCancelled:
+            return {
+                "status": "cancelled",
+                "message": "⏹ Нарезка остановлена (таймлайн не изменён).",
+            }
 
 
 def run_undo_pipeline(progress_cb=None) -> dict:
@@ -572,6 +611,8 @@ def setup_global_hotkeys(ui: DarkSilenceRemoverUI) -> None:
     """
     Installs a dedicated low-level Windows keyboard hook (WH_KEYBOARD_LL):
       - Alt + S / Alt + Ы: opens/focuses UI window anywhere
+      - Alt + Z / Alt + Я: force undo of the last cut, unconditionally. Works even if
+        the timeline was edited after the cut, where Ctrl+Z has to stay passive.
       - Ctrl + Z (inside DaVinci Resolve): intercepts cleanly when timeline sits on our cut state;
         also guards the restored pre-cut boundary against accidental Resolve micro-step undos
       - Ctrl + Shift + Z (inside DaVinci Resolve): intercepts cleanly when matching our undone state
@@ -642,12 +683,13 @@ def setup_global_hotkeys(ui: DarkSilenceRemoverUI) -> None:
     LLKHF_INJECTED = 0x10
 
     last_alt_s = 0.0
+    last_force_undo = 0.0
     last_undo = 0.0
     last_redo = 0.0
     hook_id_holder = [None]
 
     def _ll_proc(nCode: int, wParam: int, lParam: int) -> int:
-        nonlocal last_alt_s, last_undo, last_redo
+        nonlocal last_alt_s, last_undo, last_redo, last_force_undo
         try:
             if nCode >= 0 and wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
                 kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
@@ -664,6 +706,24 @@ def setup_global_hotkeys(ui: DarkSilenceRemoverUI) -> None:
                         if now - last_alt_s > 0.4:
                             last_alt_s = now
                             ui.on_hotkey_pressed()
+
+                    # Alt + Z / Alt + Я -> Force undo of the last cut, everywhere.
+                    # Unlike Ctrl+Z this does NOT require the timeline to still match
+                    # our snapshot, so a stray click or a leaked Resolve micro-undo
+                    # cannot lock the user out of their own undo.
+                    elif alt and not ctrl and (vk == 0x5A or sc == 44):
+                        now = time.time()
+                        if now - last_force_undo > 0.8:
+                            last_force_undo = now
+                            if ui.is_running:
+                                if ui.is_visible:
+                                    ui.set_status("Дождись окончания текущей операции")
+                            elif not TimelineEditor.can_undo():
+                                if ui.is_visible:
+                                    ui.set_status("Нечего отменять: нарезок в истории нет")
+                            else:
+                                ui.root.after(0, ui._on_undo_clicked)
+                        return 1
 
                     # Unified Ctrl+Z / Ctrl+Shift+Z inside Resolve (Ctrl+Y left for Resolve's own Select Forward)
                     elif ctrl and not alt and (vk == 0x5A or sc == 44):
@@ -690,6 +750,14 @@ def setup_global_hotkeys(ui: DarkSilenceRemoverUI) -> None:
                                     if ui.is_visible:
                                         ui.set_status("Уже в исходном виде (Ctrl+Shift+Z — вернуть нарезку)")
                                     return 1
+                                # The timeline drifted from our snapshot (a stray click, a
+                                # Resolve step undo). Blind interception would be unsafe, but
+                                # the user pressed Ctrl+Z on purpose: say so instead of
+                                # silently letting Resolve eat it.
+                                if TimelineEditor.can_undo() and ui.is_visible:
+                                    ui.set_status(
+                                        "Таймлайн изменён после нарезки — нажми Alt+Z, чтобы отменить нарезку принудительно"
+                                    )
 
                             if is_redo:
                                 if _hotkey_state["can_redo_resolve"]:

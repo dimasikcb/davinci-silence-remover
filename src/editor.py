@@ -11,7 +11,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from src.resolve_api import ClipMeta, ResolveTimeline
-from src.vad_engine import TimeRange
+from src.vad_engine import TimeRange, OperationCancelled
 
 _PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_HISTORY_PATH = os.path.join(_PROJECT_DIR, "history.json")
@@ -340,12 +340,37 @@ class TimelineEditor:
                 "undo": [e.to_dict() for e in cls._undo_stack[-MAX_HISTORY_ENTRIES:]],
                 "redo": [e.to_dict() for e in cls._redo_stack[-MAX_HISTORY_ENTRIES:]],
             }
+            # Never let an empty in-memory stack wipe a non-empty file. The app
+            # keeps history in RAM and rewrites the whole file, so a process that
+            # started when the file was already empty (or whose load failed)
+            # would otherwise silently destroy a usable undo/redo entry — that is
+            # exactly how an undo becomes unrecoverable.
+            if not payload["undo"] and not payload["redo"] and os.path.isfile(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        existing = json.load(f)
+                    if existing.get("undo") or existing.get("redo"):
+                        return
+                except Exception:
+                    pass
             tmp_path = path + ".tmp"
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False)
             os.replace(tmp_path, path)
         except Exception:
             pass
+
+    @classmethod
+    def reload_if_empty(cls, history_path: Optional[str] = None) -> bool:
+        """Re-reads history from disk when memory is empty. Returns True if it recovered anything.
+
+        A long-running UI and a freshly started helper can hold different stacks.
+        Before saying "nothing to undo", make sure the file really has nothing.
+        """
+        if cls._undo_stack or cls._redo_stack:
+            return False
+        cls.load_history(history_path)
+        return bool(cls._undo_stack or cls._redo_stack)
 
     @classmethod
     def _timeline_matches_state(
@@ -429,8 +454,50 @@ class TimelineEditor:
 
         live_uids = {c.unique_id for cl in current_all.values() for c in cl if c.unique_id}
 
+        # Unique IDs are NOT stable: Resolve assigns fresh ones to clips it
+        # re-creates during an undo/redo. Pruning on them alone therefore
+        # declared a perfectly restorable entry dead and wiped it — which is
+        # exactly how "undo" became unavailable. Match on what actually
+        # survives re-creation: which media sits where, and for how long.
+        def _live_sig(c: ClipMeta) -> Tuple[str, int, int]:
+            ident = ""
+            if c.unique_id:
+                ident = c.unique_id
+            if not ident:
+                ident = str(getattr(c, "file_path", "") or "")
+            return (ident, int(c.start_frame), int(c.duration))
+
+        live_by_media: set = set()
+        for cl in current_all.values():
+            for c in cl:
+                live_by_media.add((int(c.start_frame), int(c.duration)))
+
+        live_by_name: set = set()
+        for cl in current_all.values():
+            for c in cl:
+                nm = ""
+                if c.item is not None:
+                    try:
+                        nm = str(c.item.GetName() or "")
+                    except Exception:
+                        nm = ""
+                if nm:
+                    live_by_name.add((nm, int(c.start_frame), int(c.duration)))
+
         def _entry_uids(tracks: Dict[Tuple[str, int], List[SavedClipState]]) -> set:
             return {sc.unique_id for cl in tracks.values() for sc in cl if sc.unique_id}
+
+        def _entry_state_survives(tracks: Dict[Tuple[str, int], List[SavedClipState]]) -> bool:
+            """True if at least one clip of this state plausibly still exists."""
+            for cl in tracks.values():
+                for sc in cl:
+                    if (int(sc.start_frame), int(sc.duration)) in live_by_media:
+                        return True
+                    if sc.mp_name and (sc.mp_name, int(sc.start_frame), int(sc.duration)) in live_by_name:
+                        return True
+                    if sc.unique_id and sc.unique_id in live_uids:
+                        return True
+            return False
 
         def _filter_stack(stack: List[HistoryEntry], is_undo: bool) -> List[HistoryEntry]:
             reachable = set(live_uids)
@@ -443,7 +510,11 @@ class TimelineEditor:
                 other_side = e.before_clips if is_undo else e.after_clips
                 cur_uids = _entry_uids(cur_side)
                 if cur_uids and not (cur_uids & reachable):
-                    continue
+                    # IDs did not match. Only drop the entry if nothing about its
+                    # clips still resembles the live timeline — otherwise the IDs
+                    # were simply re-issued by Resolve and the entry is usable.
+                    if not _entry_state_survives(cur_side):
+                        continue
                 kept_rev.append(e)
                 reachable.update(_entry_uids(other_side))
             kept_rev.reverse()
@@ -916,8 +987,11 @@ class TimelineEditor:
         apply_fades: bool = False,
         fade_frames: int = 0,
         progress_cb: Optional[Callable[[float, str], None]] = None,
+        cancel_event: Optional[Any] = None,
     ) -> Dict[str, object]:
         """Executes ripple deletion of silence ranges and records a full Undo/Redo snapshot."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise OperationCancelled("Нарезка остановлена пользователем.")
         if not silence_ranges and not silence_ranges_by_clip_key:
             return {"status": "no_silence", "message": "Тишина не обнаружена."}
 
@@ -1092,6 +1166,8 @@ class TimelineEditor:
             try:
                 for (t_type, t_idx) in ordered_keys:
                     for p in plans_by_track[(t_type, t_idx)]:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise OperationCancelled("Нарезка остановлена пользователем.")
                         if p.mp_item is None:
                             raise RuntimeError("Отсутствует ссылка на медиафайл при нарезке — таймлайн сохранён.")
                         sp = p.orig_clip.speed_pct if p.orig_clip else 100.0
@@ -1124,6 +1200,10 @@ class TimelineEditor:
             except Exception:
                 self._delete_timeline_items(all_staged_cut_items)
                 raise
+
+            if cancel_event is not None and cancel_event.is_set():
+                self._delete_timeline_items(all_staged_cut_items)
+                raise OperationCancelled("Нарезка остановлена пользователем.")
 
             if progress_cb:
                 progress_cb(96.0, f"Замена исходных клипов ({len(items_to_delete)} шт)...")
@@ -1188,6 +1268,8 @@ class TimelineEditor:
                         mp_item=p.mp_item,
                     ))
         else:
+            if cancel_event is not None and cancel_event.is_set():
+                raise OperationCancelled("Нарезка остановлена пользователем.")
             if progress_cb:
                 progress_cb(93.0, f"Замена исходных клипов ({len(items_to_delete)} шт)...")
             self._delete_timeline_items(items_to_delete)
@@ -1319,6 +1401,10 @@ class TimelineEditor:
         self, progress_cb: Optional[Callable[[float, str], None]] = None
     ) -> Dict[str, object]:
         """Restores the timeline state prior to the last silence removal and pushes onto Redo stack."""
+        if not self._undo_stack:
+            # Memory can be empty while the file still holds a usable entry
+            # (fresh process, failed load, another instance's write).
+            self.reload_if_empty()
         if not TimelineEditor._undo_stack:
             return {"status": "error", "message": "Нет сохранённой операции для отмены."}
 
@@ -1351,6 +1437,8 @@ class TimelineEditor:
         self, progress_cb: Optional[Callable[[float, str], None]] = None
     ) -> Dict[str, object]:
         """Re-applies the last undone silence removal without re-running AI."""
+        if not self._redo_stack:
+            self.reload_if_empty()
         if not TimelineEditor._redo_stack:
             return {"status": "error", "message": "Нет отменённой операции для возврата."}
 

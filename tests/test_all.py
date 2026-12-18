@@ -13,7 +13,14 @@ PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
-from src.vad_engine import SileroVAD, VADEngine, TimeRange, VAD_SAMPLE_RATE
+from src.vad_engine import (
+    SileroVAD,
+    VADEngine,
+    TimeRange,
+    VAD_SAMPLE_RATE,
+    OperationCancelled,
+    _is_hallucinated_segment,
+)
 from src.audio_loader import load_audio, _load_audio_ffmpeg
 from src.editor import slice_clip_by_silence, compute_cumulative_silence, TimelineEditor, clip_meta_key
 from src.resolve_api import ClipMeta, ResolveTimeline
@@ -72,15 +79,45 @@ def test_vad_beeps_clicks_and_speech():
         real_audio = load_audio(sample_wav)
         kept_real = engine.analyze_audio(real_audio, min_silence_ms=250)
         assert len(kept_real) == 2, f"Expected 2 speech phrases in Audio 2_003, got {kept_real}"
-        # Inject a 2200 Hz beep into the middle of the trailing silence (at 4.00s..4.20s)
+        # Inject a 2200 Hz beep AND a 0.35s broadband hiss/rustle burst into trailing silence
         with_beep = real_audio.copy()
         s_b = int(4.00 * VAD_SAMPLE_RATE)
         e_b = min(len(with_beep), int(4.20 * VAD_SAMPLE_RATE))
         with_beep[s_b:e_b] += _tone(2200.0, (e_b - s_b) / VAD_SAMPLE_RATE, 0.35)[: e_b - s_b]
+        s_h = min(len(with_beep), int(4.30 * VAD_SAMPLE_RATE))
+        e_h = min(len(with_beep), int(4.65 * VAD_SAMPLE_RATE))
+        if e_h > s_h:
+            with_beep[s_h:e_h] += rng.normal(0.0, 0.04, e_h - s_h).astype(np.float32)
         kept_with_beep = engine.analyze_audio(with_beep, min_silence_ms=250)
-        assert len(kept_with_beep) == 2, f"Beep was not rejected! Got {kept_with_beep}"
+        assert len(kept_with_beep) == 2, f"Beep/noise was not rejected! Got {kept_with_beep}"
         assert kept_with_beep[-1].end < s_b, "Kept range leaked into trailing beep!"
         print(f"      Real voiceover check: 2 phrases preserved, click & injected 2200Hz beep removed (OK)")
+
+    # 5. Hallucinated captions & unvoiced bursts must be rejected; cancel_event stops immediately
+    assert _is_hallucinated_segment("СПОКОЙНАЯ МУЗЫКА", 0.55, -0.95, 2) is True
+    assert _is_hallucinated_segment("Субтитры субтитров Н.Новикова", 0.82, -0.92, 4) is True
+
+    import threading
+    ev_cancel = threading.Event()
+    ev_cancel.set()
+    vad_cancelled = False
+    try:
+        engine.analyze_audio(pure_beeps, cancel_event=ev_cancel)
+    except OperationCancelled:
+        vad_cancelled = True
+    assert vad_cancelled, "Expected OperationCancelled when cancel_event is set"
+
+    # 6. 1-frame tail rounding snap: short trailing audio diff must not leave a 1-frame tail clip
+    orig_analyze = engine.analyze_audio
+    engine.analyze_audio = lambda *_a, **_kw: [TimeRange(16000, 48000)]
+    try:
+        dummy_audio = np.zeros(int(4.95 * VAD_SAMPLE_RATE), dtype=np.float32)
+        tail_sil = engine.get_silence_timeline_ranges(
+            dummy_audio, clip_tl_start=108000, clip_duration=150, fps=30.0
+        )
+        assert tail_sil[0].start == 108000 and tail_sil[-1].end == 108150, f"Stray boundary sliver: {tail_sil}"
+    finally:
+        engine.analyze_audio = orig_analyze
 
     print("      ✓ Silero VAD + Анти-писк + Whisper-фильтр: ПРОЙДЕН")
 
@@ -536,18 +573,92 @@ def test_editor_mock_no_duplication_and_undo():
         assert TimelineEditor.prune_stale_history(rtl2) is True
         assert TimelineEditor.undo_count() == 0 and TimelineEditor.redo_count() == 0
 
-        # SavedClipState exact source_end serialization & UI Ctrl+Shift+Z labels check
+        # SavedClipState exact source_end serialization & UI Ctrl+Shift+Z / Stop button check
         from src.editor import SavedClipState
         from src.ui import DarkSilenceRemoverUI
+        import threading
         sc_test = SavedClipState.from_clip_meta(
             ClipMeta(None, mp2, "", "audio", 1, 108639, 116401, 7762, 30, 7790, 0, 30.0, unique_id="x1")
         )
         sc_rt = SavedClipState.from_dict(sc_test.to_dict())
         assert sc_rt.source_start == 30 and sc_rt.source_end == 7790 and sc_rt.duration == 7762
-        ui_check = DarkSilenceRemoverUI(on_process_callback=lambda **_kw: {}).build()
+
+        # Cancellation before and mid-staging in TimelineEditor leaves timeline & undo stack untouched
+        ed2_cur = rtl2.get_all_clips()
+        first_c = min(ed2_cur[("audio", 2)], key=lambda c: c.start_frame)
+        uids_before_cancel = sorted(rtl2.timeline.items.keys())
+        ev_cut = threading.Event()
+        orig_app2 = rtl2.media_pool.AppendToTimeline
+        stage_calls = [0]
+        def _cancel_on_second(dicts):
+            stage_calls[0] += 1
+            res = orig_app2(dicts)
+            if stage_calls[0] >= 1:
+                ev_cut.set()
+            return res
+
+        rtl2.media_pool.AppendToTimeline = _cancel_on_second
+        ed_cancelled = False
+        try:
+            ed2.apply_silence_removal(
+                all_track_clips=ed2_cur,
+                silence_ranges=[],
+                target_clip_metas=[first_c],
+                silence_ranges_by_clip_key={first_c.unique_id: [TimeRange(first_c.start_frame + 5, first_c.start_frame + 12)]},
+                cancel_event=ev_cut,
+            )
+        except OperationCancelled:
+            ed_cancelled = True
+        finally:
+            rtl2.media_pool.AppendToTimeline = orig_app2
+        assert ed_cancelled, "Expected OperationCancelled mid-staging in TimelineEditor.apply_silence_removal"
+        assert sorted(rtl2.timeline.items.keys()) == uids_before_cancel, "Scratch items leaked on cancel!"
+
+        # UI Stop button & Esc cancellation check (inside real Tkinter mainloop)
+        seen_cancel_ev = []
+        done_ev = threading.Event()
+        def _slow_proc(**kw):
+            ev = kw["cancel_event"]
+            seen_cancel_ev.append(ev)
+            ev.wait(timeout=2.0)
+            done_ev.set()
+            return {"status": "cancelled", "message": "⏹ Нарезка остановлена (таймлайн не изменён)."}
+
+        ui_check = DarkSilenceRemoverUI(on_process_callback=_slow_proc).build()
+        ui_state = {}
+        def _poll_finish(tries=0):
+            if done_ev.is_set() and not ui_check.is_running:
+                ui_state["running"] = ui_check.is_running
+                ui_state["btn_text"] = str(ui_check.btn_remove.cget("text"))
+                ui_state["status"] = str(ui_check.lbl_status.cget("text"))
+                ui_check.root.quit()
+            elif tries < 40:
+                ui_check.root.after(25, lambda: _poll_finish(tries + 1))
+            else:
+                ui_check.root.quit()
+
         try:
             assert "Ctrl+Shift+Z" in str(ui_check.btn_redo.cget("text"))
             assert "Ctrl+Y" not in str(ui_check.btn_redo.cget("text"))
+            def _step_start():
+                ui_check._on_remove_clicked()
+                ui_state["started_running"] = ui_check.is_running
+                ui_state["stop_btn_text"] = str(ui_check.btn_remove.cget("text"))
+                ui_state["stop_btn_state"] = str(ui_check.btn_remove.cget("state"))
+            def _step_esc():
+                ui_check._on_escape_pressed()
+                ui_check.root.after(25, _poll_finish)
+
+            ui_check.root.after(30, _step_start)
+            ui_check.root.after(80, _step_esc)
+            ui_check.root.mainloop()
+
+            assert ui_state.get("started_running") is True
+            assert "Остановить" in ui_state.get("stop_btn_text", "")
+            assert ui_state.get("stop_btn_state") == "normal"
+            assert seen_cancel_ev and seen_cancel_ev[0].is_set()
+            assert ui_state.get("running") is False
+            assert "Удалить" in ui_state.get("btn_text", "")
         finally:
             ui_check.root.destroy()
     finally:

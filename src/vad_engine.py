@@ -24,16 +24,28 @@ WINDOW_SIZE = 512      # 32 ms per chunk
 CONTEXT_SIZE = 64      # prepended context samples
 MODEL_URL = "https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx"
 
-# Standalone hesitation / filler tokens (multi-char only so real 1-letter words like 'и', 'а', 'в', 'я' stay safe)
-_HESITATION_WORD_RE = re.compile(r"^(?:э{2,}|а{2,}|м{2,}|у{2,}|о{2,}|ы{2,}|эм+|ам+|хм+|мм+)$")
+# Standalone hesitation / filler tokens (multi-char only inside phrases; isolated 1-char groans checked separately)
+_HESITATION_WORD_RE = re.compile(r"^(?:э{2,}|а{2,}|м{2,}|у{2,}|о{2,}|ы{2,}|эм+|ам+|хм+|мм+|ээ*|аа*)$")
+_STANDALONE_FILLER_TOKENS = frozenset({"а", "э", "у", "ы", "м", "х", "к", "п", "т", "о", "и", "эм", "ам", "хм", "мм", "ээ", "аа", "ну", "ага", "угу"})
 _NON_WORD_CHAR_RE = re.compile(r"[^\wа-яА-ЯёЁ]")
 _BRACKETED_TAG_RE = re.compile(r"^\s*[\[\(\*♪].*[\]\)\*♪]\s*$")
 _HALLUCINATION_PHRASES = (
-    "субтитры",
-    "редактор субтитров",
+    "субтитр",
+    "редактор",
+    "корректор",
     "продолжение следует",
     "спасибо за просмотр",
     "подписывайтесь",
+    "музыка",
+    "мелодия",
+    "аплодисменты",
+    "смех",
+    "вздох",
+    "кашель",
+    "тишина",
+    "music",
+    "applause",
+    "laughter",
     "dimatorzok",
     "amara.org",
 )
@@ -81,6 +93,10 @@ class TimeRange:
     @property
     def duration(self) -> int:
         return max(0, self.end - self.start)
+
+
+class OperationCancelled(Exception):
+    """Raised cleanly when the user stops an in-progress silence removal operation."""
 
 
 class SileroVAD:
@@ -219,7 +235,7 @@ def _is_valid_whisper_word(
     clean = _NON_WORD_CHAR_RE.sub("", word_text).lower()
     if not clean:
         return False
-    if cut_hesitations and _HESITATION_WORD_RE.match(clean):
+    if cut_hesitations and len(clean) >= 2 and _HESITATION_WORD_RE.match(clean):
         return False
     if word_prob < 0.10 and seg_no_speech > 0.78 and len(clean) <= 2:
         return False
@@ -229,16 +245,53 @@ def _is_valid_whisper_word(
 
 
 def _is_hallucinated_segment(seg_text: str, seg_no_speech: float, seg_logprob: float, word_count: int) -> bool:
-    """Detects common Whisper silence/noise hallucinations."""
+    """Detects common Whisper silence/noise/sound-effect hallucinations."""
     if _BRACKETED_TAG_RE.match(seg_text):
         return True
-    low = seg_text.strip().lower()
+    stripped = seg_text.strip()
+    low = stripped.lower()
     if any(h in low for h in _HALLUCINATION_PHRASES):
         if seg_no_speech > 0.35 or seg_logprob < -0.75 or word_count <= 4:
             return True
+    # All-caps short non-speech sound descriptions (e.g. 'СПОКОЙНАЯ МУЗЫКА', 'ЗВУК КЛИКА')
+    letters = [ch for ch in stripped if ch.isalpha()]
+    if len(letters) >= 4 and stripped == stripped.upper() and (seg_no_speech > 0.45 or seg_logprob < -0.90):
+        return True
     if seg_logprob < -1.15 and seg_no_speech > 0.78:
         return True
     return False
+
+
+def _island_pitch_harmonicity(seg: np.ndarray) -> Tuple[float, float]:
+    """
+    Fast vectorized pitch-range autocorrelation (75..450 Hz) via FFT.
+    Returns `(max_harmonicity, p75_harmonicity)` across 32 ms frames (step 16 ms).
+    Real vowels exceed 0.75-0.98; unvoiced clicks/hisses/rustles sit below 0.52.
+    """
+    if len(seg) < WINDOW_SIZE:
+        return 0.0, 0.0
+    hop = WINDOW_SIZE // 2
+    n_lags = 214  # 16000 / 75 Hz
+    min_lag = 35  # 16000 / 450 Hz
+    peaks: List[float] = []
+    for s in range(0, len(seg) - WINDOW_SIZE + 1, hop):
+        w = seg[s : s + WINDOW_SIZE].astype(np.float64)
+        w = w - float(np.mean(w))
+        sq = w * w
+        total_e = float(np.sum(sq))
+        if total_e < 1e-7:
+            continue
+        cum = np.cumsum(sq)
+        lags = np.arange(min_lag, n_lags)
+        ea = cum[-1 - lags]
+        eb = total_e - cum[lags - 1]
+        denom = np.sqrt(np.maximum(ea * eb, 1e-18))
+        ac = np.fft.irfft(np.abs(np.fft.rfft(w, n=1024)) ** 2)[:n_lags]
+        peaks.append(float(np.max(ac[min_lag:n_lags] / denom)))
+    if not peaks:
+        return 0.0, 0.0
+    arr = np.asarray(peaks, dtype=np.float32)
+    return float(np.max(arr)), float(np.percentile(arr, 75))
 
 
 class VADEngine:
@@ -281,6 +334,7 @@ class VADEngine:
         use_whisper: bool = True,
         language: str = "ru",
         progress_cb: Optional[Callable[[float, str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> List[TimeRange]:
         """
         Detects real spoken speech intervals (in sample indices), removing silence,
@@ -291,11 +345,16 @@ class VADEngine:
         neighbouring material. Pass it when analysing a short piece that may
         itself be a cough, otherwise the detector compares the cough to itself.
         """
+        if cancel_event is not None and cancel_event.is_set():
+            raise OperationCancelled("Нарезка остановлена пользователем.")
+
         audio_len = len(audio)
         if audio_len < WINDOW_SIZE:
             return []
 
         self.vad.load(progress_cb=lambda s: progress_cb(0.0, s) if progress_cb else None)
+        if cancel_event is not None and cancel_event.is_set():
+            raise OperationCancelled("Нарезка остановлена пользователем.")
         self.vad.reset_states()
 
         n_frames = audio_len // WINDOW_SIZE
@@ -319,6 +378,8 @@ class VADEngine:
         freqs_valid = freqs[valid_mask]
 
         for idx in range(n_frames):
+            if cancel_event is not None and (idx & 31) == 0 and cancel_event.is_set():
+                raise OperationCancelled("Нарезка остановлена пользователем.")
             s = idx * WINDOW_SIZE
             chunk = audio[s : s + WINDOW_SIZE]
             vad_probs[idx] = self.vad.forward_chunk(chunk)
@@ -400,6 +461,9 @@ class VADEngine:
         # Drop isolated 1-2 frame (<= 64 ms) clicks/pops surrounded by >= 160 ms silence on both sides
         active = self._drop_isolated_clicks(active, max_click_frames=2, guard_silence_frames=5)
 
+        if cancel_event is not None and cancel_event.is_set():
+            raise OperationCancelled("Нарезка остановлена пользователем.")
+
         # Cut coughs and sharp non-speech bursts. Done before Whisper because a
         # cough is loud and voice-shaped: VAD calls it speech, and Whisper often
         # turns it into a word, so it used to survive every later filter.
@@ -419,8 +483,30 @@ class VADEngine:
         if not islands:
             return []
 
-        # 5. Whisper word-level semantic verification (rejects non-speech beeps/coughs/noise)
-        rejected_ranges: List[TimeRange] = []
+        # 5. Filter out unvoiced noise/breath/rustle/click islands before & alongside Whisper
+        unvoiced_rejected: List[TimeRange] = []
+        voiced_islands: List[TimeRange] = []
+        for isl in islands:
+            if isl.duration >= int(0.12 * VAD_SAMPLE_RATE):
+                f0 = max(0, isl.start // WINDOW_SIZE)
+                f1 = min(len(flatness), max(f0 + 1, (isl.end + WINDOW_SIZE - 1) // WINDOW_SIZE))
+                mean_flat = float(np.mean(flatness[f0:f1]))
+                if mean_flat >= 0.44 or isl.duration <= int(0.75 * VAD_SAMPLE_RATE):
+                    hn_max, hn_p75 = _island_pitch_harmonicity(audio[isl.start : isl.end])
+                    is_unvoiced_noise = (hn_max < 0.55) or (
+                        isl.duration <= int(0.65 * VAD_SAMPLE_RATE) and mean_flat >= 0.46 and hn_p75 < 0.52
+                    )
+                    if is_unvoiced_noise:
+                        unvoiced_rejected.append(isl)
+                        continue
+            voiced_islands.append(isl)
+
+        islands = voiced_islands
+        if not islands:
+            return []
+
+        # 6. Whisper word-level semantic verification (rejects non-speech beeps/coughs/noise)
+        rejected_ranges: List[TimeRange] = list(unvoiced_rejected)
         single_word_islands: List[TimeRange] = []
 
         if use_whisper:
@@ -432,6 +518,7 @@ class VADEngine:
                 language=language,
                 cut_hesitations=cut_hesitations,
                 progress_cb=progress_cb,
+                cancel_event=cancel_event,
             )
             rejected_ranges.extend(rejected_by_whisper)
             for isl, wc in zip(kept_islands, word_counts):
@@ -522,20 +609,26 @@ class VADEngine:
         language: str = "ru",
         cut_hesitations: bool = True,
         progress_cb: Optional[Callable[[float, str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[List[TimeRange], List[TimeRange], List[int]]:
         """
         Packs active acoustic islands into compact phrase batches and verifies each island
         against Whisper word timestamps. Returns (kept_islands, rejected_islands, word_counts).
         """
+        if cancel_event is not None and cancel_event.is_set():
+            raise OperationCancelled("Нарезка остановлена пользователем.")
+
         model = WhisperVerifier.load(
             self.whisper_size,
             progress_cb=lambda msg: progress_cb(42.0, msg) if progress_cb else None,
         )
+        if cancel_event is not None and cancel_event.is_set():
+            raise OperationCancelled("Нарезка остановлена пользователем.")
 
         sr = VAD_SAMPLE_RATE
         natural_gap_max = int(0.45 * sr)
-        compact_sep_len = int(0.28 * sr)
-        edge_pad = int(0.20 * sr)
+        compact_sep_len = int(0.60 * sr)  # Clear 600ms separator prevents Whisper smearing words across gaps
+        edge_pad = int(0.25 * sr)
         max_batch_samples = int(24.0 * sr)
 
         batches: List[List[TimeRange]] = []
@@ -559,6 +652,8 @@ class VADEngine:
         kept_word_counts: List[int] = []
 
         for b_idx, batch in enumerate(batches):
+            if cancel_event is not None and cancel_event.is_set():
+                raise OperationCancelled("Нарезка остановлена пользователем.")
             if progress_cb:
                 pct = 45.0 + (b_idx / max(1, len(batches))) * 45.0
                 progress_cb(pct, f"Проверка речи ИИ Whisper ({b_idx + 1}/{len(batches)})...")
@@ -600,6 +695,8 @@ class VADEngine:
 
             valid_words: List[Tuple[int, int, float]] = []
             for seg in segs:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise OperationCancelled("Нарезка остановлена пользователем.")
                 seg_words = list(seg.words or [])
                 if _is_hallucinated_segment(seg.text or "", seg.no_speech_prob, seg.avg_logprob, len(seg_words)):
                     continue
@@ -618,9 +715,10 @@ class VADEngine:
                         valid_words.append((ws, we, float(getattr(w, "probability", 1.0))))
 
             word_hit_counts = [0] * len(batch)
+            word_max_probs = [0.0] * len(batch)
             min_ov = int(0.032 * sr)
 
-            for ws, we, _wprob in valid_words:
+            for ws, we, wprob in valid_words:
                 w_dur = we - ws
                 overlapping: List[Tuple[int, float, int]] = []
                 for cs, ce, i_idx in island_spans:
@@ -629,26 +727,36 @@ class VADEngine:
                         isl = batch[i_idx]
                         f0 = max(0, isl.start // WINDOW_SIZE)
                         f1 = min(len(rms), max(f0 + 1, (isl.end + WINDOW_SIZE - 1) // WINDOW_SIZE))
-                        energy_score = float(np.sum(rms[f0:f1] ** 2))
-                        overlapping.append((i_idx, energy_score, ov))
+                        mean_rms_sq = float(np.mean(rms[f0:f1] ** 2))
+                        overlapping.append((i_idx, ov * mean_rms_sq, ov))
 
                 if not overlapping:
                     continue
 
-                if w_dur <= int(0.65 * sr):
-                    for i_idx, _, _ in overlapping:
-                        word_hit_counts[i_idx] += 1
-                else:
-                    main_idx = max(overlapping, key=lambda item: item[1])[0]
-                    word_hit_counts[main_idx] += 1
-                    for i_idx, _, _ in overlapping:
-                        if i_idx == main_idx:
+                overlapping.sort(key=lambda item: item[1], reverse=True)
+                main_idx = overlapping[0][0]
+                word_hit_counts[main_idx] += 1
+                if wprob > word_max_probs[main_idx]:
+                    word_max_probs[main_idx] = wprob
+
+                # Never let one word bleed onto another island across a >=0.45s gap!
+                # Only allow multi-island credit when a long span (>0.65s) bridges a genuine natural micro-dip.
+                if w_dur > int(0.65 * sr):
+                    for i_idx, _, _ in overlapping[1:]:
+                        lo_i, hi_i = min(main_idx, i_idx), max(main_idx, i_idx)
+                        connected_naturally = all(
+                            (batch[k + 1].start - batch[k].end) <= natural_gap_max
+                            for k in range(lo_i, hi_i)
+                        )
+                        if not connected_naturally:
                             continue
                         isl = batch[i_idx]
                         f0 = max(0, isl.start // WINDOW_SIZE)
                         f1 = min(len(vad_probs), max(f0 + 1, (isl.end + WINDOW_SIZE - 1) // WINDOW_SIZE))
                         if isl.duration >= int(0.16 * sr) and float(np.max(vad_probs[f0:f1])) >= 0.70:
                             word_hit_counts[i_idx] += 1
+                            if wprob > word_max_probs[i_idx]:
+                                word_max_probs[i_idx] = wprob
 
             for i_idx, isl in enumerate(batch):
                 # A single recognised word is not proof of speech: Whisper labels
@@ -663,6 +771,48 @@ class VADEngine:
                     keep = isl.duration < int(0.62 * sr)
                 else:
                     keep = False
+
+                # Standalone re-check for short isolated 1-word / low-prob survivors
+                # so batch speech cannot mask a hallucination or non-lexical groan ("А...", "Э!", noise).
+                if keep and isl.duration <= int(0.55 * sr) and (words <= 1 or word_max_probs[i_idx] < 0.45):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise OperationCancelled("Нарезка остановлена пользователем.")
+                    left_gap = (isl.start - batch[i_idx - 1].end) if i_idx > 0 else natural_gap_max + 1
+                    right_gap = (batch[i_idx + 1].start - isl.end) if i_idx + 1 < len(batch) else natural_gap_max + 1
+                    if min(left_gap, right_gap) >= int(0.30 * sr) or word_max_probs[i_idx] < 0.35:
+                        iso_pad = np.zeros(int(0.20 * sr), dtype=np.float32)
+                        iso_audio = np.concatenate([iso_pad, audio[isl.start : isl.end], iso_pad]).astype(np.float32, copy=False)
+                        iso_segs, _ = model.transcribe(
+                            iso_audio,
+                            language=language,
+                            word_timestamps=True,
+                            vad_filter=False,
+                            condition_on_previous_text=False,
+                            no_speech_threshold=0.70,
+                            log_prob_threshold=-1.2,
+                            beam_size=2,
+                        )
+                        iso_words: List[Tuple[str, float, float, float]] = []
+                        iso_bad_halluc = False
+                        for isg in iso_segs:
+                            isg_words = list(isg.words or [])
+                            if _is_hallucinated_segment(isg.text or "", isg.no_speech_prob, isg.avg_logprob, len(isg_words)):
+                                iso_bad_halluc = True
+                                continue
+                            for iw in isg_words:
+                                iw_prob = float(getattr(iw, "probability", 1.0))
+                                if _is_valid_whisper_word(iw.word or "", iw_prob, float(isg.no_speech_prob), float(isg.avg_logprob), cut_hesitations):
+                                    clean_iw = _NON_WORD_CHAR_RE.sub("", iw.word or "").lower()
+                                    if clean_iw:
+                                        iso_words.append((clean_iw, iw_prob, float(isg.no_speech_prob), float(isg.avg_logprob)))
+                        if iso_bad_halluc or not iso_words:
+                            keep = False
+                        elif len(iso_words) == 1:
+                            tok, iprob, ins, _ilp = iso_words[0]
+                            if ins >= 0.60 and iprob < 0.50:
+                                keep = False
+                            elif cut_hesitations and tok in _STANDALONE_FILLER_TOKENS and (ins >= 0.42 or iprob < 0.50):
+                                keep = False
 
                 if keep:
                     kept.append(isl)
@@ -1058,6 +1208,7 @@ class VADEngine:
         language: str = "ru",
         speed_scale: float = 1.0,
         progress_cb: Optional[Callable[[float, str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> List[TimeRange]:
         """
         Returns list of SILENCE and unwanted-noise intervals in timeline frame coordinates.
@@ -1079,6 +1230,7 @@ class VADEngine:
             use_whisper=use_whisper,
             language=language,
             progress_cb=progress_cb,
+            cancel_event=cancel_event,
         )
 
         audio_len = len(audio)
@@ -1102,13 +1254,33 @@ class VADEngine:
 
         silence_frames: List[TimeRange] = []
         eff_sample_rate = VAD_SAMPLE_RATE * eff_scale
+        tail_snap_samples = max(32, int(0.05 * eff_sample_rate))
         for s in silence_samples:
-            f_start = clip_tl_start + int(round((s.start / eff_sample_rate) * fps))
-            f_end = clip_tl_start + int(round((s.end / eff_sample_rate) * fps))
+            f_start = clip_tl_start if s.start == 0 else (
+                clip_tl_start + int(round((s.start / eff_sample_rate) * fps))
+            )
+            f_end = clip_end_frame if s.end >= audio_len - tail_snap_samples else (
+                clip_tl_start + int(round((s.end / eff_sample_rate) * fps))
+            )
             f_start = max(clip_tl_start, min(clip_end_frame, f_start))
             f_end = max(clip_tl_start, min(clip_end_frame, f_end))
             if f_end > f_start:
                 silence_frames.append(TimeRange(f_start, f_end))
+
+        # Eliminate stray 1-2 frame (< ~70ms) micro-slivers at boundaries or between silences
+        if silence_frames:
+            min_sub_frames = 3
+            if (silence_frames[0].start - clip_tl_start) < min_sub_frames:
+                silence_frames[0].start = clip_tl_start
+            if (clip_end_frame - silence_frames[-1].end) < min_sub_frames:
+                silence_frames[-1].end = clip_end_frame
+            merged_frames: List[TimeRange] = [silence_frames[0]]
+            for sf in silence_frames[1:]:
+                if sf.start - merged_frames[-1].end < min_sub_frames:
+                    merged_frames[-1].end = max(merged_frames[-1].end, sf.end)
+                else:
+                    merged_frames.append(sf)
+            silence_frames = merged_frames
 
         return silence_frames
 

@@ -26,6 +26,8 @@ class DarkSilenceRemoverUI:
     FG_MUTED = "#909090"
     ACCENT = "#d63939"
     ACCENT_HOVER = "#eb4444"
+    BTN_STOP = "#c2621a"
+    BTN_STOP_HOVER = "#d97324"
     BTN_UNDO_ACTIVE = "#3a4a5e"
     BTN_UNDO_HOVER = "#4a5d75"
 
@@ -50,6 +52,7 @@ class DarkSilenceRemoverUI:
         self.root: Optional[tk.Tk] = None
         self.is_visible = False
         self.is_running = False
+        self._cancel_event: Optional[threading.Event] = None
 
         self.var_pause_duration = None
 
@@ -74,21 +77,22 @@ class DarkSilenceRemoverUI:
         root.attributes("-topmost", True)
 
         root.protocol("WM_DELETE_WINDOW", self.hide)
-        root.bind("<Escape>", lambda event: self.hide())
+        root.bind("<Escape>", lambda event: self._on_escape_pressed())
         root.bind("<Return>", lambda event: self._on_remove_clicked())
 
-        # Unified Ctrl+Z / Ctrl+Shift+Z handler (works on EN & RU layouts without double-firing)
+        # Unified Ctrl+Z / Ctrl+Shift+Z handler (works on EN & RU layouts without double-firing).
+        # Alt+Z also works here, so undo is reachable without focusing Resolve.
         def _on_key(event):
             ctrl = bool(event.state & 4)
             shift = bool(event.state & 1)
-            if not ctrl:
-                return None
+            alt = bool(event.state & 8)  # Mod1 = Alt on Windows
             if event.keycode == 90:  # Z / Я
-                if shift:
+                if ctrl and shift:
                     self._on_redo_clicked()
-                else:
+                    return "break"
+                if ctrl or alt:
                     self._on_undo_clicked()
-                return "break"
+                    return "break"
             return None
 
         root.bind("<KeyPress>", _on_key)
@@ -209,7 +213,7 @@ class DarkSilenceRemoverUI:
 
         self.btn_undo = tk.Button(
             history_row,
-            text="↩  Отменить (Ctrl+Z)",
+            text="↩  Отменить (Alt+Z)",
             font=("Segoe UI", 8),
             bg="#2a2a2a",
             fg="#888888",
@@ -414,7 +418,7 @@ class DarkSilenceRemoverUI:
             except Exception:
                 pass
         if self.btn_undo:
-            self.btn_undo.configure(text=f"↩  Отменить (Ctrl+Z){f' [{undo_cnt}]' if undo_cnt > 1 else ''}")
+            self.btn_undo.configure(text=f"↩  Отменить (Alt+Z){f' [{undo_cnt}]' if undo_cnt > 1 else ''}")
             self._set_btn_state(self.btn_undo, undo_cnt > 0 and not self.is_running)
         if self.btn_redo:
             self.btn_redo.configure(text=f"↪  Вернуть (Ctrl+Shift+Z){f' [{redo_cnt}]' if redo_cnt > 1 else ''}")
@@ -477,11 +481,39 @@ class DarkSilenceRemoverUI:
             "↪ Нарезка возвращена обратно",
         )
 
+    def _on_escape_pressed(self) -> None:
+        """Stops active silence removal cleanly on Esc, or hides the window when idle."""
+        if self.is_running and self._cancel_event is not None:
+            self._on_stop_clicked()
+        else:
+            self.hide()
+
+    def _on_stop_clicked(self) -> None:
+        """Signals active silence removal to stop safely before touching the timeline."""
+        if not self.is_running or self._cancel_event is None or self._cancel_event.is_set():
+            return
+        self._cancel_event.set()
+        if self.btn_remove:
+            self.btn_remove.configure(
+                state=tk.DISABLED,
+                text="⏳  Остановка нарезки...",
+                cursor="arrow",
+            )
+        self.set_status("Остановка нарезки (таймлайн не изменится)...")
+
     def _on_remove_clicked(self) -> None:
         if self.is_running:
             return
         self.is_running = True
-        self.btn_remove.configure(state=tk.DISABLED, text="⏳  Фоновый анализ и нарезка...")
+        self._cancel_event = threading.Event()
+        self.btn_remove.configure(
+            state=tk.NORMAL,
+            text="⏹   Остановить нарезку (Esc)",
+            bg=self.BTN_STOP,
+            activebackground=self.BTN_STOP_HOVER,
+            cursor="hand2",
+            command=self._on_stop_clicked,
+        )
         self._set_btn_state(self.btn_undo, False)
         self._set_btn_state(self.btn_redo, False)
         self.set_stats("")
@@ -504,23 +536,29 @@ class DarkSilenceRemoverUI:
 
         threading.Thread(
             target=self._worker_thread,
-            args=(settings,),
+            args=(settings, self._cancel_event),
             daemon=True,
         ).start()
 
-    def _worker_thread(self, settings: dict) -> None:
+    def _worker_thread(self, settings: dict, cancel_event: threading.Event) -> None:
         try:
             result = self.on_process(
                 settings=settings,
                 progress_cb=lambda pct, msg: (self.set_progress(pct), self.set_status(msg)),
+                cancel_event=cancel_event,
             )
 
-            if result.get("status") == "success":
+            status = result.get("status")
+            if status == "success":
                 sec = result.get("silence_sec", 0.0)
                 segs = result.get("segments_count", 0)
                 self.set_stats(f"✅ Удалено {sec:.1f} с мусора и тишины ({segs} сегм.)")
                 self.set_status("Готово! Отменить: Ctrl+Z • Вернуть: Ctrl+Shift+Z")
                 self.set_progress(100.0)
+            elif status == "cancelled":
+                self.set_stats("")
+                self.set_status(result.get("message", "⏹ Нарезка остановлена (таймлайн не изменён)."))
+                self.set_progress(0.0)
             else:
                 msg = result.get("message", "Завершено.")
                 self.set_status(msg)
@@ -533,8 +571,14 @@ class DarkSilenceRemoverUI:
         finally:
             def _finish_worker_ui():
                 self.is_running = False
+                self._cancel_event = None
                 self.btn_remove.configure(
-                    state=tk.NORMAL, text="▶   Удалить тишину и шумы (Enter)"
+                    state=tk.NORMAL,
+                    text="▶   Удалить тишину и шумы (Enter)",
+                    bg=self.ACCENT,
+                    activebackground=self.ACCENT_HOVER,
+                    cursor="hand2",
+                    command=self._on_remove_clicked,
                 )
                 self._refresh_history_buttons()
                 self.refresh_scope()
